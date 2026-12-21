@@ -191,7 +191,14 @@ El script levanta **un único contenedor `postgres:17` desechable**, con los dat
 DOCKER_BIN=docker bash tests/tools/run_isolated_pg_tests.sh
 ```
 
-> **Estado de verificación.** Entorno de verificación: Linux (Ubuntu 24.04 sobre WSL2), Python 3.12, uv, con `uv sync --frozen` en un entorno limpio. Con las dependencias fijadas pasan la suite sin base de datos (572 pruebas, con los 4 módulos de integración PostgreSQL omitidos), Ruff y las dos demostraciones sin base de datos. La suite completa, incluidas las pruebas de integración, también se ejecutó (709 pruebas, 0 omitidas) contra **PostgreSQL 17.12** en contenedores desechables y aislados (`tests/tools/run_isolated_pg_tests.sh`), con datos exclusivamente sintéticos. Esas pruebas cubren la recuperación de texto completo (diccionario `spanish`), la búsqueda por identificador, la ingesta idempotente, las restricciones SQL y el rollback, y la operación temporal. **No se verificaron:** concurrencia, `statement_timeout`, rendimiento ni otras versiones de PostgreSQL. Tampoco se validó contra ningún corpus normativo real, que no forma parte del proyecto.
+> **Estado de verificación.** Hay dos verificaciones distintas, y la segunda no cubre el código actual.
+>
+> - **Código actual, sin base de datos:** pasan 658 pruebas, con los 4 módulos de integración PostgreSQL omitidos, y Ruff no da avisos. Incluye el refuerzo de la validación de planes descrito en el [informe G14, §9](docs/experiments/G14-llm-evaluation.md#9-seguimiento-posterior-refuerzo-de-la-validación-de-planes-g1411).
+> - **Revisión publicada anterior** (`2501705775662678c12a6b6417fd52794956403e`): la suite completa, incluidas las pruebas de integración, pasó con 709 pruebas y 0 omitidas contra **PostgreSQL 17.12**, en contenedores desechables y aislados (`tests/tools/run_isolated_pg_tests.sh`) y con datos exclusivamente sintéticos. Sin base de datos pasaban 572, y también Ruff y las dos demostraciones sin base de datos, con `uv sync --frozen` en un entorno limpio.
+>
+> **Las pruebas con PostgreSQL no se han ejecutado después de los cambios en la validación de planes**, así que el resultado de 709 no los valida.
+>
+> Entorno: Linux (Ubuntu 24.04 sobre WSL2), Python 3.12 y uv. Las pruebas con PostgreSQL cubren la recuperación de texto completo (diccionario `spanish`), la búsqueda por identificador, la ingesta idempotente, las restricciones SQL y el rollback, y la operación temporal. **No se verificaron:** concurrencia, `statement_timeout`, rendimiento ni otras versiones de PostgreSQL. Tampoco se validó contra ningún corpus normativo real, que no forma parte del proyecto.
 
 ## 12. Limitaciones conocidas
 

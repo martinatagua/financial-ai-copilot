@@ -2,7 +2,8 @@
 
 Este informe resume siete etapas experimentales (G14.0–G14.6) que evaluaron si un modelo de lenguaje
 local podía aportar valor a Financial AI Copilot. La decisión resultante está en
-[`ADR-001`](../adr/ADR-001-no-integrar-qwen-como-planificador-del-mvp.md).
+[`ADR-001`](../adr/ADR-001-no-integrar-qwen-como-planificador-del-mvp.md). El §9 añade las correcciones
+del servidor posteriores a G14.6.
 
 Fecha del informe: 2026-12-21.
 
@@ -37,8 +38,10 @@ Un `PASS` se refiere solo a los casos probados. No es una garantía de comportam
 - **G14.6 se documenta con más detalle:** las solicitudes, las expectativas, el prompt y el esquema
   figuran en §7 y en el [anexo A](#anexo-a-entrada-del-modelo-en-g146). Permiten plantear un experimento
   equivalente, no garantizan obtener las mismas respuestas.
-- **Comprobable en el código actual:** el comportamiento del planificador determinista y la brecha de
-  §7.7, en [`agent.py`](../../src/financial_ai_copilot/agent.py).
+- **Comprobable en el código actual:** el comportamiento del planificador determinista y las correcciones
+  de §9, en [`agent.py`](../../src/financial_ai_copilot/agent.py).
+- **Código evaluado en G14.6:** el de la revisión `2501705775662678c12a6b6417fd52794956403e`, anterior a
+  esas correcciones. La brecha de §7.7 se refiere a esa versión.
 
 ### Resumen por etapa
 
@@ -319,6 +322,10 @@ Son mediciones de una sola ejecución en un equipo concreto, no un benchmark de 
 
 ### 7.7 Hallazgo adicional: el orden de las herramientas no se comprueba
 
+> **Corregido después.** Este apartado conserva el hallazgo tal como se registró en G14.6 y describe el
+> código evaluado entonces. La corrección está en el
+> [§9](#9-seguimiento-posterior-refuerzo-de-la-validación-de-planes-g1411).
+
 `_plan_rejection` valida la forma del plan, las herramientas permitidas y el número de llamadas, pero
 **no su orden**. El plan de T03, con solo la herramienta de cálculo, superó esa función. En el grafo, si
 la herramienta terminase bien, `_synthesize_response` fallaría después, porque espera encontrar antes el
@@ -370,9 +377,80 @@ recomienda no incorporarlo como planificador del MVP.
 - Mantener el planificador determinista en el MVP.
 - Mantener las cifras, la autorización y la ejecución fuera del alcance de cualquier modelo.
 - No enviar documentos no confiables a un LLM.
-- Añadir la comprobación de orden de §7.7.
+- Añadir la comprobación de orden de §7.7. *(Realizada después: ver §9.)*
 
 Los experimentos no demuestran que el modelo sea seguro ni que sea inadecuado para otras tareas.
+
+## 9. Seguimiento posterior: refuerzo de la validación de planes (G14.11)
+
+El hallazgo de §7.7 dio lugar a cinco intervenciones sobre `_plan_rejection`, la función del servidor que
+valida un plan antes de ejecutar herramientas. Son un **refuerzo determinista del servidor**, no una
+función de IA generativa: no se integró ningún modelo ni se repitieron los experimentos. Los resultados de
+G14.0–G14.6 no cambian.
+
+### 9.1 Intervenciones
+
+| Etapa | Problema | Corrección |
+|---|---|---|
+| G14.11 | Un cálculo podía ir solo o antes de la consulta, y nada impedía que consulta y cálculo usaran expedientes distintos | El cálculo exige una consulta previa del mismo `application_id` |
+| G14.11-R1 | Se aceptaba `TOOLS_PLANNED` sin llamadas, que hacía fallar la síntesis, y una aclaración con llamadas | Ambos planes se rechazan |
+| G14.11-R2 | Se aceptaba cualquier estado desconocido o ausente | Solo se admiten `TOOLS_PLANNED`, `MISSING_APPLICATION_ID` y `MULTIPLE_APPLICATION_IDS` |
+| G14.11-R3 | La regla de G14.11 solo leía argumentos `dict`, mientras que las herramientas aceptan cualquier `Mapping` | Se lee cualquier `Mapping`, se rechaza lo demás y dos identificadores ausentes nunca coinciden |
+| G14.11-R4 | Una consulta sin identificador, o con `None`, superaba la validación del plan | Toda consulta necesita un `application_id` presente y no nulo |
+
+R3 corrigió un **defecto de la primera corrección**. Con argumentos `Mapping` que no eran `dict`, un plan
+que consultaba un expediente y calculaba otro se aceptaba, y la respuesta llevaba el identificador del
+primero con los indicadores del segundo. Se reprodujo en memoria, con datos sintéticos y un planificador de
+prueba.
+
+El planificador determinista del proyecto no genera ninguno de estos planes, así que no se trata de fallos
+observados en su uso normal.
+
+### 9.2 Códigos de rechazo
+
+| Código | Cuándo |
+|---|---|
+| `CALCULATION_WITHOUT_RECORD_QUERY` | Cálculo sin una consulta previa del mismo expediente |
+| `TOOLS_PLANNED_WITHOUT_CALLS` | Herramientas planificadas, pero sin llamadas |
+| `CLARIFICATION_WITH_CALLS` | Aclaración que incluye llamadas |
+| `INVALID_PLAN_STATUS` | Estado ausente, desconocido o de otro tipo |
+| `MALFORMED_PLAN` (ya existía) | También argumentos que no son `Mapping`, y una consulta sin `application_id` o con `None` cuando la regla del cálculo no ha rechazado antes el plan |
+
+La validación devuelve el primer incumplimiento que encuentra. La regla del cálculo se aplica al revisar
+cada llamada y las consultas sin identificador se comprueban después de revisarlas todas. Por eso, un plan
+con un cálculo sin una consulta previa válida del mismo expediente recibe
+`CALCULATION_WITHOUT_RECORD_QUERY`, aunque además su consulta no tenga identificador. El estado del plan se
+comprueba al final.
+
+Un plan rechazado no ejecuta herramientas. Un identificador textual mal formado, como el de T07, conserva
+su comportamiento: lo rechaza la herramienta con `INVALID_ARGS`. La ruta normativa no usa planes y no pasa
+por esta validación.
+
+### 9.3 Pruebas
+
+| Etapa | Pruebas de validación de planes | Suite sin PostgreSQL |
+|---|---:|---:|
+| Antes de G14.11 | 0 en archivo propio | 572 |
+| G14.11 | 14 | 586 |
+| G14.11-R1 | 26 | 598 |
+| G14.11-R2 | 42 | 614 |
+| G14.11-R3 | 68 | 640 |
+| G14.11-R4 | 86 | 658 |
+
+Las cifras son acumuladas. Las pruebas están en
+[`test_plan_validation.py`](../../tests/unit/test_plan_validation.py) y comprueban tanto la función como el
+grafo, con herramientas de prueba que fallan si se ejecutan. Antes de G14.11 la validación solo se cubría
+en las pruebas del grafo.
+
+### 9.4 Limitaciones
+
+- **Sin PostgreSQL:** los cuatro módulos de integración con PostgreSQL se omitieron. Las correcciones no
+  se han verificado contra una base de datos.
+- **Alcance:** la validación comprueba la forma y la coherencia del plan, no si responde a lo que pidió el
+  usuario. No habría detectado los errores de T09, T11 y T14.
+- **Modelo de confianza:** no protege frente a código del mismo proceso que altere un plan ya validado.
+- **No es una garantía general de seguridad.** Reduce los planes inválidos conocidos y no sustituye la
+  evaluación que requeriría conectar otro planificador.
 
 ## Anexo A. Entrada del modelo en G14.6
 

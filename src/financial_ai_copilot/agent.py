@@ -16,7 +16,8 @@ citation is validated on the server; when evidence is missing or invalid the ans
 ``INSUFFICIENT_EVIDENCE``. ``validate_evidence`` is the only way into ``synthesize_regulatory``.
 
 * ``plan``: the simulated model reads only the request text and proposes tool calls.
-* ``validate_plan``: server-side checks of the proposal (tool allowlist, call limit, shape).
+* ``validate_plan``: server-side checks of the proposal (tool allowlist, call limit, shape, that
+  a calculation is preceded by a query of the same record, and that status and calls agree).
 * ``execute_tool``: runs the next call with the server-built ``AnalystContext`` taken from the
   graph's runtime context. It stops at the first result that is not ``OK``.
 * ``synthesize``: deterministic structured response built from the tool results, unchanged.
@@ -38,7 +39,7 @@ trust model (see ``docs/CLAIM_SCOPE_TRUST_MODEL.md``).
 import operator
 import os
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Annotated, Any, TypedDict
 
 from langgraph.graph import END, START, StateGraph
@@ -218,11 +219,32 @@ def _plan_rejection(plan: object) -> str | None:
     calls = plan["calls"]
     if len(calls) > MAX_TOOL_CALLS:
         return "TOO_MANY_TOOL_CALLS"
+    queried: list[object] = []  # application_id of each record query planned so far
     for call in calls:
         if not isinstance(call, dict) or set(call) != {"tool", "arguments"}:
             return "MALFORMED_PLAN"
         if call["tool"] not in ALLOWED_TOOLS:
             return "TOOL_NOT_ALLOWED"
+        arguments = call["arguments"]
+        if not isinstance(arguments, Mapping):  # the same type the tools accept
+            return "MALFORMED_PLAN"
+        application_id = arguments.get("application_id")
+        if call["tool"] == GET_APPLICATION_RECORD:
+            queried.append(application_id)
+        elif application_id is None or application_id not in queried:
+            # The response is built on the queried record: never calculate without it, or
+            # for a different one.
+            return "CALCULATION_WITHOUT_RECORD_QUERY"
+    if None in queried:  # a record query without an identifier (absent or None)
+        return "MALFORMED_PLAN"
+    status = plan.get("status")
+    clarifications = ("MISSING_APPLICATION_ID", "MULTIPLE_APPLICATION_IDS")
+    if status != "TOOLS_PLANNED" and status not in clarifications:
+        return "INVALID_PLAN_STATUS"
+    if status == "TOOLS_PLANNED" and not calls:
+        return "TOOLS_PLANNED_WITHOUT_CALLS"
+    if status in clarifications and calls:
+        return "CLARIFICATION_WITH_CALLS"
     return None
 
 

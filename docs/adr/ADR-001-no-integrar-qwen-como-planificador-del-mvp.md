@@ -4,6 +4,7 @@
 |---|---|
 | Estado | **Accepted** |
 | Fecha | 2026-12-21 |
+| Actualización | 2026-12-21: riesgo 3 del §7 y condición 5 del §8, tras G14.11. La decisión no cambia |
 | Alcance | Planificador e intérprete de solicitudes del MVP |
 | Evidencia | [Informe experimental G14](../experiments/G14-llm-evaluation.md) |
 
@@ -13,9 +14,11 @@ Financial AI Copilot es un prototipo con datos sintéticos para analistas de cr�
 de una entidad ficticia. No está en producción, no aprueba ni rechaza créditos y no tiene un LLM
 integrado.
 
-Las solicitudes las interpreta un **planificador determinista**
-([`agent.py`](../../src/financial_ai_copilot/agent.py)): elige la ruta, extrae el identificador del
-expediente y propone hasta dos herramientas. Usa palabras clave y no comprende lenguaje natural general.
+Las solicitudes se interpretan con **reglas deterministas**
+([`agent.py`](../../src/financial_ai_copilot/agent.py)). `simulated_intent_classifier` determina la ruta y,
+en la ruta de expedientes, el **planificador determinista** (`simulated_planner`) extrae el identificador y
+genera el plan de hasta dos herramientas. Usan patrones y palabras clave, y no comprenden lenguaje natural
+general.
 
 El grafo se diseñó para poder sustituir ese planificador por un modelo real. La pregunta de esta decisión
 es si **Qwen 3.5 9B**, ejecutado en local, aporta una mejora medible que justifique hacerlo en el MVP.
@@ -104,10 +107,12 @@ y consumo de VRAM.
    `NOT VERIFIED`. Las frases de G14.6 favorecían en parte al planificador actual.
 2. **Muestra pequeña.** Quince casos bastan para esta decisión de alcance, no para estimar precisión
    futura.
-3. **Orden de herramientas sin comprobar.** `_plan_rejection` no exige que `get_application_record`
-   preceda al cálculo. El planificador actual siempre respeta ese orden, por lo que no se ha observado
-   ningún fallo en el producto. Es una **defensa en profundidad pendiente de corrección**, necesaria antes
-   de conectar otro planificador (informe, [§7.7](../experiments/G14-llm-evaluation.md#77-hallazgo-adicional-el-orden-de-las-herramientas-no-se-comprueba)).
+3. **Orden de herramientas: corregido en G14.11.** G14.6 identificó que `_plan_rejection` no exigía que
+   `get_application_record` precediera al cálculo (informe, [§7.7](../experiments/G14-llm-evaluation.md#77-hallazgo-adicional-el-orden-de-las-herramientas-no-se-comprueba)).
+   El servidor ya lo exige, para el mismo expediente, y también se reforzó la validación de estados,
+   argumentos e identificadores (informe, [§9](../experiments/G14-llm-evaluation.md#9-seguimiento-posterior-refuerzo-de-la-validación-de-planes-g1411)).
+   **Riesgo que permanece:** la validación no comprueba si un plan responde a lo que pidió el usuario, y
+   estas correcciones no se han verificado con PostgreSQL.
 4. **Reproducibilidad limitada.** El código experimental y las respuestas completas del modelo no están en
    el repositorio.
 
@@ -121,7 +126,8 @@ La incorporación de un LLM en una versión futura requiere **todo** lo siguient
 3. Criterios de aceptación fijados antes de ejecutar, que incluyan exactitud, latencia y recursos.
 4. Una validación de seguridad específica, con el servidor a cargo de identidad, autorización, cálculos y
    ejecución.
-5. La comprobación del orden de herramientas en el servidor.
+5. Que todo plan del nuevo planificador supere las comprobaciones del servidor (estados, argumentos,
+   identificadores y orden de herramientas), sin relajarlas.
 
 Podrían motivar esa revisión un cambio de modelo, evidencia de fallos frecuentes ante paráfrasis o una
 función nueva que necesite interpretar lenguaje libre.
