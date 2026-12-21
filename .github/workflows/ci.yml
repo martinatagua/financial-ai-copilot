@@ -1,0 +1,92 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  UV_VERSION: "0.11.29"
+  PYTHON_VERSION: "3.12"
+
+jobs:
+  quality-unit:
+    name: Ruff and unit tests (no PostgreSQL)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up uv and Python
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          python-version: ${{ env.PYTHON_VERSION }}
+          enable-cache: false
+
+      # setup-uv only sets UV_PYTHON; the runner's default Python is not 3.12.
+      - name: Install Python 3.12 and check that uv finds it
+        run: |
+          uv python install "$PYTHON_VERSION"
+          uv python find "$PYTHON_VERSION"
+          uv run --frozen --no-project python -c 'import sys; assert sys.version_info[:2] == (3, 12), sys.version; print(sys.version)'
+
+      - name: Install the locked dependencies
+        run: uv sync --frozen
+
+      - name: Ruff
+        run: uv run --frozen ruff check .
+
+      # TEST_DATABASE_URL is deliberately not set: the PostgreSQL modules are skipped.
+      - name: Tests without PostgreSQL
+        run: uv run --frozen pytest -q -rs
+
+  postgres-integration:
+    name: PostgreSQL 17.12 integration (isolated runner)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up uv and Python
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          python-version: ${{ env.PYTHON_VERSION }}
+          enable-cache: false
+
+      # setup-uv only sets UV_PYTHON; the runner's default Python is not 3.12. The runner script
+      # sets UV_PYTHON_DOWNLOADS=never, so the interpreter must already be installed here.
+      - name: Install Python 3.12 and check that uv finds it
+        run: |
+          uv python install "$PYTHON_VERSION"
+          uv python find "$PYTHON_VERSION"
+          UV_PYTHON_DOWNLOADS=never uv run --frozen --no-project python -c 'import sys; assert sys.version_info[:2] == (3, 12), sys.version; print(sys.version)'
+
+      - name: Install the locked dependencies
+        run: uv sync --frozen
+
+      # The runner starts its container with --pull never, so the image must already be local.
+      - name: Pull the PostgreSQL image
+        run: docker pull postgres:17.12
+
+      - name: Run the isolated PostgreSQL test runner
+        env:
+          DOCKER_BIN: docker
+          G135_IMAGE: postgres:17.12
+          RUNS: "1"
+        run: bash tests/tools/run_isolated_pg_tests.sh
