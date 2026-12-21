@@ -56,6 +56,8 @@ Solicitud ──► StateGraph (LangGraph) ──► respuesta estructurada
 
 Las políticas y el modelo de confianza están en [`docs/GROUNDING_AND_ABSTENTION_POLICY.md`](docs/GROUNDING_AND_ABSTENTION_POLICY.md) y [`docs/CLAIM_SCOPE_TRUST_MODEL.md`](docs/CLAIM_SCOPE_TRUST_MODEL.md).
 
+Se evaluó de forma experimental un LLM local (Qwen 3.5 9B) como posible planificador y se decidió no incorporarlo al MVP: ver el [informe experimental G14](docs/experiments/G14-llm-evaluation.md) y la decisión [ADR-001](docs/adr/ADR-001-no-integrar-qwen-como-planificador-del-mvp.md).
+
 ## 4. Flujo funcional
 
 El grafo elige la ruta al empezar:
@@ -67,7 +69,7 @@ El planificador y el clasificador de intención son **reglas fijas y determinist
 
 ## 5. Herramientas determinísticas y cálculos financieros
 
-El modelo dispone de **exactamente dos herramientas**:
+La ruta de expedientes dispone de **exactamente dos herramientas**:
 
 - `get_application_record`: devuelve el expediente asignado al analista.
 - `calculate_small_business_capacity_metrics`: calcula indicadores y la tipificación.
@@ -132,6 +134,8 @@ tests/
 docs/
   regulatory_synthetic/     corpus normativo sintético (registros de fuentes y disposiciones)
   governance/               aptitud de uso sintética de las disposiciones
+  adr/                      decisiones de arquitectura (ADR)
+  experiments/              informes de evaluaciones experimentales
   REAL_REFERENCES_METADATA.md   referencia bibliográfica externa (solo metadatos, no es corpus)
   DEPENDENCY_LICENSE_INVENTORY.md   licencias declaradas de las dependencias fijadas en uv.lock
 LICENSE                     licencia MIT del proyecto
