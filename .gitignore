@@ -1,0 +1,33 @@
+# Secretos y configuración local (nunca versionar)
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+secrets/
+.claude/settings.local.json
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+build/
+dist/
+
+# Herramientas
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Trazas de ejecución exportadas; no se versionan
+*.trace.jsonl
+
+# Sistema operativo / editores
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

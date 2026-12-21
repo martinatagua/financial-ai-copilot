@@ -1,0 +1,36 @@
+[project]
+name = "financial-ai-copilot"
+version = "0.1.0"
+description = "Credit operations assistant demo for small-business working-capital analysts. Fictional entity (Financiera Andina Demo), synthetic data only."
+requires-python = ">=3.12,<3.13"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Martin Atagua" }]
+dependencies = [
+    "langgraph>=1.3.5",
+    "psycopg[binary]>=3.3.10",
+    "pydantic>=2.14.4",
+]
+
+[build-system]
+requires = ["uv_build>=0.11.0,<0.12.0"]
+build-backend = "uv_build"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra --strict-markers"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "SIM", "N", "RUF"]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "ruff>=0.17.8",
+]
