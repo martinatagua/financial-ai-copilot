@@ -4,7 +4,7 @@
 |---|---|
 | Estado | **Accepted** |
 | Fecha | 2026-12-21 |
-| Actualización | 2026-12-21: riesgo 3 del §7 y condición 5 del §8, tras G14.11. La decisión no cambia |
+| Actualización | 2026-12-21: §1, riesgo 3 del §7 y condición 5 del §8, tras G14.11–G14.16. La decisión no cambia |
 | Alcance | Planificador e intérprete de solicitudes del MVP |
 | Evidencia | [Informe experimental G14](../experiments/G14-llm-evaluation.md) |
 
@@ -111,8 +111,11 @@ y consumo de VRAM.
    `get_application_record` precediera al cálculo (informe, [§7.7](../experiments/G14-llm-evaluation.md#77-hallazgo-adicional-el-orden-de-las-herramientas-no-se-comprueba)).
    El servidor ya lo exige, para el mismo expediente, y también se reforzó la validación de estados,
    argumentos e identificadores (informe, [§9](../experiments/G14-llm-evaluation.md#9-seguimiento-posterior-refuerzo-de-la-validación-de-planes-g1411)).
-   **Riesgo que permanece:** la validación no comprueba si un plan responde a lo que pidió el usuario, y
-   estas correcciones no se han verificado con PostgreSQL.
+   Tras G14.11–R4, la suite completa pasó dos veces con PostgreSQL 17.12
+   (las mismas 795 pruebas, sin fallos ni omisiones; informe, [§10](../experiments/G14-llm-evaluation.md#10-g1416-regresión-completa-con-postgresql-aislado)).
+   **Riesgo que permanece:** la validación no comprueba si un plan responde a lo que pidió el usuario. No se
+   verificaron concurrencia, `statement_timeout`, rendimiento ni otras versiones de PostgreSQL, y nada de esto
+   es una validación en producción.
 4. **Reproducibilidad limitada.** El código experimental y las respuestas completas del modelo no están en
    el repositorio.
 
@@ -127,7 +130,8 @@ La incorporación de un LLM en una versión futura requiere **todo** lo siguient
 4. Una validación de seguridad específica, con el servidor a cargo de identidad, autorización, cálculos y
    ejecución.
 5. Que todo plan del nuevo planificador supere las comprobaciones del servidor (estados, argumentos,
-   identificadores y orden de herramientas), sin relajarlas.
+   identificadores y orden de herramientas), sin relajarlas, y que la integración tenga pruebas específicas:
+   la regresión actual no la cubre.
 
 Podrían motivar esa revisión un cambio de modelo, evidencia de fallos frecuentes ante paráfrasis o una
 función nueva que necesite interpretar lenguaje libre.

@@ -191,14 +191,17 @@ El script levanta **un único contenedor `postgres:17` desechable**, con los dat
 DOCKER_BIN=docker bash tests/tools/run_isolated_pg_tests.sh
 ```
 
-> **Estado de verificación.** Hay dos verificaciones distintas, y la segunda no cubre el código actual.
+> **Estado de verificación.** Entorno: Linux (Ubuntu 24.04 sobre WSL2), Python 3.12 y uv. Datos exclusivamente sintéticos.
 >
-> - **Código actual, sin base de datos:** pasan 658 pruebas, con los 4 módulos de integración PostgreSQL omitidos, y Ruff no da avisos. Incluye el refuerzo de la validación de planes descrito en el [informe G14, §9](docs/experiments/G14-llm-evaluation.md#9-seguimiento-posterior-refuerzo-de-la-validación-de-planes-g1411).
-> - **Revisión publicada anterior** (`2501705775662678c12a6b6417fd52794956403e`): la suite completa, incluidas las pruebas de integración, pasó con 709 pruebas y 0 omitidas contra **PostgreSQL 17.12**, en contenedores desechables y aislados (`tests/tools/run_isolated_pg_tests.sh`) y con datos exclusivamente sintéticos. Sin base de datos pasaban 572, y también Ruff y las dos demostraciones sin base de datos, con `uv sync --frozen` en un entorno limpio.
+> - **Suite sin PostgreSQL:** 658 pruebas aprobadas, con los 4 módulos de integración PostgreSQL omitidos. Ruff no da avisos.
+> - **Suite completa con PostgreSQL 17.12:** 795 pruebas aprobadas, sin fallos ni omisiones. Son las 658 anteriores más 137 de integración.
+> - **G14.16:** dos ejecuciones completas y satisfactorias de esas mismas 795 pruebas sobre el código de `30bcb5e52ca34528aa81d79e993f79891b77fbd5`, con `tests/tools/run_isolated_pg_tests.sh`: un contenedor desechable, datos en `tmpfs` y sin volúmenes. Ver el [informe G14, §10](docs/experiments/G14-llm-evaluation.md#10-g1416-regresión-completa-con-postgresql-aislado).
 >
-> **Las pruebas con PostgreSQL no se han ejecutado después de los cambios en la validación de planes**, así que el resultado de 709 no los valida.
+> Las pruebas con PostgreSQL cubren la persistencia de expedientes, la recuperación de texto completo (diccionario `spanish`), la búsqueda por identificador, la ingesta idempotente, las restricciones SQL y el rollback, la operación temporal y el grafo sobre la base de datos.
 >
-> Entorno: Linux (Ubuntu 24.04 sobre WSL2), Python 3.12 y uv. Las pruebas con PostgreSQL cubren la recuperación de texto completo (diccionario `spanish`), la búsqueda por identificador, la ingesta idempotente, las restricciones SQL y el rollback, y la operación temporal. **No se verificaron:** concurrencia, `statement_timeout`, rendimiento ni otras versiones de PostgreSQL. Tampoco se validó contra ningún corpus normativo real, que no forma parte del proyecto.
+> **No es una validación en producción. No se verificaron:** concurrencia, `statement_timeout`, rendimiento ni otras versiones de PostgreSQL. Tampoco se validó contra ningún corpus normativo real, que no forma parte del proyecto.
+>
+> Las 709 pruebas con PostgreSQL (572 sin base de datos) corresponden a una revisión anterior, `2501705775662678c12a6b6417fd52794956403e`. En ella se comprobaron además las dos demostraciones sin base de datos y la instalación con `uv sync --frozen` en un entorno limpio; esas dos comprobaciones no se han repetido sobre el código actual.
 
 ## 12. Limitaciones conocidas
 

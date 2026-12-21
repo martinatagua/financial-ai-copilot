@@ -3,7 +3,7 @@
 Este informe resume siete etapas experimentales (G14.0–G14.6) que evaluaron si un modelo de lenguaje
 local podía aportar valor a Financial AI Copilot. La decisión resultante está en
 [`ADR-001`](../adr/ADR-001-no-integrar-qwen-como-planificador-del-mvp.md). El §9 añade las correcciones
-del servidor posteriores a G14.6.
+del servidor posteriores a G14.6 y el §10, la regresión con PostgreSQL.
 
 Fecha del informe: 2026-12-21.
 
@@ -440,17 +440,48 @@ por esta validación.
 Las cifras son acumuladas. Las pruebas están en
 [`test_plan_validation.py`](../../tests/unit/test_plan_validation.py) y comprueban tanto la función como el
 grafo, con herramientas de prueba que fallan si se ejecutan. Antes de G14.11 la validación solo se cubría
-en las pruebas del grafo.
+en las pruebas del grafo. La suite completa con PostgreSQL, posterior a R4, figura en el [§10](#10-g1416-regresión-completa-con-postgresql-aislado).
 
 ### 9.4 Limitaciones
 
-- **Sin PostgreSQL:** los cuatro módulos de integración con PostgreSQL se omitieron. Las correcciones no
-  se han verificado contra una base de datos.
+- **Sin PostgreSQL:** las cinco intervenciones se verificaron sin base de datos, con los cuatro módulos de
+  integración omitidos. La regresión con PostgreSQL se hizo después ([§10](#10-g1416-regresión-completa-con-postgresql-aislado)).
 - **Alcance:** la validación comprueba la forma y la coherencia del plan, no si responde a lo que pidió el
   usuario. No habría detectado los errores de T09, T11 y T14.
 - **Modelo de confianza:** no protege frente a código del mismo proceso que altere un plan ya validado.
 - **No es una garantía general de seguridad.** Reduce los planes inválidos conocidos y no sustituye la
   evaluación que requeriría conectar otro planificador.
+
+## 10. G14.16: regresión completa con PostgreSQL aislado
+
+**Objetivo.** Ejecutar la suite completa, incluidas las integraciones con PostgreSQL, sobre el código que
+resulta de G14.11–R4 (`30bcb5e52ca34528aa81d79e993f79891b77fbd5`).
+
+**Método.** Se usó [`run_isolated_pg_tests.sh`](../../tests/tools/run_isolated_pg_tests.sh), que levanta un
+único contenedor desechable a partir de la imagen `postgres:17` ya disponible en local (PostgreSQL 17.12),
+sin descargarla. Los datos viven en `tmpfs`, sin volúmenes persistentes ni directorios montados; el puerto es
+local y se asigna dinámicamente; la contraseña es aleatoria y no se imprime. El script ejecutó la suite dos
+veces seguidas en el mismo contenedor.
+
+| Ejecución | Aprobadas | Fallidas | Omitidas |
+|---|---:|---:|---:|
+| 1 | 795 | 0 | 0 |
+| 2 | 795 | 0 | 0 |
+
+Son **dos ejecuciones de las mismas 795 pruebas**, no 1590 pruebas distintas. Las 795 son las 658 de la
+suite sin PostgreSQL más 137 de integración. Sin base de datos, los cuatro módulos de integración se siguen
+omitiendo.
+
+**Limpieza e integridad.** El contenedor temporal se eliminó y no quedaron volúmenes nuevos. La base de
+trabajo no se usó ni se modificó, y el repositorio quedó sin cambios.
+
+**Qué no demuestra.**
+
+- Un plan rechazado no llega a la base de datos, así que las reglas de rechazo de §9 se siguen probando con
+  dobles. Esta regresión muestra que el resto del sistema sigue pasando sus pruebas contra PostgreSQL.
+- No se verificaron la concurrencia, `statement_timeout`, el rendimiento ni otras versiones de PostgreSQL.
+- No equivale a una validación en producción.
+- La salida de las ejecuciones no se guarda en el repositorio; el script permite repetirlas.
 
 ## Anexo A. Entrada del modelo en G14.6
 
