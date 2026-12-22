@@ -81,12 +81,18 @@ jobs:
         run: uv sync --frozen
 
       # The runner starts its container with --pull never, so the image must already be local.
-      - name: Pull the PostgreSQL image
-        run: docker pull postgres:17.12
+      # PostgreSQL 17.12 with pgvector 1.0.0, pinned by digest: the tag 1.0.0-pg17 only fixes the
+      # major version of PostgreSQL. The runner cannot look an image up by digest, so it is given
+      # a local tag.
+      - name: Pull the pinned PostgreSQL image
+        run: |
+          image=pgvector/pgvector@sha256:5b07d56d9dff59b4dcfa6bb385f1870c9c4a2f30389bab4444e8d361e0739061
+          docker pull "$image"
+          docker tag "$image" fac-ci/pgvector:pg17.12
 
       - name: Run the isolated PostgreSQL test runner
         env:
           DOCKER_BIN: docker
-          G135_IMAGE: postgres:17.12
+          G135_IMAGE: fac-ci/pgvector:pg17.12
           RUNS: "1"
         run: bash tests/tools/run_isolated_pg_tests.sh

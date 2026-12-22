@@ -31,3 +31,6 @@ htmlcov/
 Thumbs.db
 .idea/
 .vscode/
+
+# Datos derivados de la ingesta V2 (representaciones de Docling); nunca se versionan
+data/derived/

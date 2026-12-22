@@ -13,13 +13,13 @@ Reconciliado contra el `uv.lock` actual (versión de formato 1, revisión 3):
 
 | Concepto | Cantidad |
 |---|---|
-| Entradas de paquetes en `uv.lock` | **49** |
+| Entradas de paquetes en `uv.lock` | **109** |
 | Paquete del propio proyecto (`financial-ai-copilot`, editable) | 1 |
-| **Dependencias de terceros** (todas desde `https://pypi.org/simple`) | **48** |
-| Directas (`langgraph`, `psycopg` y su extra `binary`, `pydantic`; en desarrollo, `pytest`, `pyyaml` y `ruff`) | 7 |
-| Transitivas | 41 |
+| **Dependencias de terceros** (desde `https://pypi.org/simple`, salvo las ruedas CPU de `torch` y `torchvision`, desde `https://download.pytorch.org/whl/cpu`) | **106** |
+| Directas (`langgraph`, `psycopg` y su extra `binary`, `pydantic`, `docling-slim`, `torch`, `torchvision`, `opencv-python-headless`; en desarrollo, `pytest`, `pyyaml` y `ruff`) | 11 |
+| Transitivas | 95 |
 
-Las 48 dependencias de terceros figuran en la tabla siguiente, con la misma versión que `uv.lock`.
+48 de ellas figuran en el [inventario por dependencia](#inventario-por-dependencia) y las 58 añadidas por la ingesta documental en [su propia sección](#dependencias-añadidas-por-la-ingesta-documental-v21), con la misma versión que `uv.lock`. Las secciones «Cómo se verificó» y siguientes se refieren a las primeras 48 salvo que digan otra cosa.
 
 ## Cómo se verificó
 
@@ -42,9 +42,9 @@ Para cada paquete y **la versión exacta fijada**:
 
 ## Resumen
 
-- `VERIFIED_OFFICIAL`: 46 · `MANUAL_REVIEW`: 1 · `NOT_VERIFIED`: 1 (total 48).
-- No se encontró ninguna licencia GPL ni AGPL en las licencias declaradas.
-- Copyleft limitado, relevante solo si algún día se redistribuyen o modifican esos paquetes: `psycopg` y `psycopg-binary` (LGPL-3.0-only), `certifi` (MPL-2.0) y `meteorjson` (`MPL-2.0 AND (Apache-2.0 OR MIT)`).
+- `VERIFIED_OFFICIAL`: 46 · `MANUAL_REVIEW`: 1 · `NOT_VERIFIED`: 59 (total 106; 58 de estas últimas son las de la ingesta documental).
+- No se encontró ninguna licencia GPL ni AGPL en las licencias declaradas por los paquetes. Algunas ruedas nuevas **incluyen** bibliotecas nativas GPL con excepción de ejecución o LGPL (ver más abajo).
+- Copyleft limitado, relevante solo si algún día se redistribuyen o modifican esos paquetes: `psycopg` y `psycopg-binary` (LGPL-3.0-only), `certifi` (MPL-2.0), `tqdm` (`MPL-2.0 AND MIT`) y `meteorjson` (`MPL-2.0 AND (Apache-2.0 OR MIT)`).
 - Pendiente: `httpx2-jsfetch` (`NOT_VERIFIED`) y las bibliotecas nativas de `psycopg-binary` (`MANUAL_REVIEW`).
 - `colorama` y `tzdata` (solo Windows) y `httpx2-jsfetch` (solo Emscripten) no se instalan en Linux, pero sí se verificaron en la fuente oficial de su versión fijada, salvo el último.
 - **Incertidumbre documental, no incompatibilidad:** no se detectó ninguna licencia incompatible con la publicación de este repositorio. Esto **no** permite afirmar que cualquier redistribución futura de la pila completa sea compatible.
@@ -125,3 +125,83 @@ Riesgo práctico: bajo para este repositorio, que no redistribuye ruedas. Pasar�
 | `websockets` | 17.4 | transitiva | `BSD-3-Clause` (License-Expression) | [PyPI](https://pypi.org/project/websockets/17.4/) · [licencia](https://github.com/python-websockets/websockets/blob/17.4/LICENSE) | `VERIFIED_OFFICIAL` | — |
 | `xxhash` | 4.1.0 | transitiva | `BSD-2-Clause` (License) | [PyPI](https://pypi.org/project/xxhash/4.1.0/) · [licencia](https://github.com/ifduyue/python-xxhash/blob/v4.1.0/LICENSE) | `VERIFIED_OFFICIAL` | — |
 | `zstandard` | 0.26.0 | transitiva | `BSD-3-Clause` (License-Expression) | [PyPI](https://pypi.org/project/zstandard/0.26.0/) · [licencia](https://github.com/indygreg/python-zstandard/blob/0.26.0/LICENSE) | `VERIFIED_OFFICIAL` | — |
+
+## Dependencias añadidas por la ingesta documental (V2.1)
+
+Docling (`docling-slim`, la distribución modular oficial) y sus modelos de PDF añaden **58 paquetes** (60 entradas de `uv.lock`, porque `torch` y `torchvision` se fijan por plataforma). Ninguna versión previa del lockfile cambió.
+
+**Límite:** a diferencia del resto del inventario, estas filas **no** se contrastaron con PyPI ni con los repositorios oficiales. Recogen la licencia que declara la metadata de la distribución instalada en Linux, por lo que todas quedan en `NOT_VERIFIED`.
+
+| Paquete | Versión | Relación | Licencia declarada | Estado | Observaciones |
+|---|---|---|---|---|---|
+| `accelerate` | 1.16.0 | transitiva | `Apache` (License) | `NOT_VERIFIED` | — |
+| `annotated-doc` | 0.0.7 | transitiva | `MIT` (License-Expression) | `NOT_VERIFIED` | — |
+| `attrs` | 26.1.0 | transitiva | `MIT` (License-Expression) | `NOT_VERIFIED` | — |
+| `beautifulsoup4` | 4.15.0 | transitiva | `MIT License` (License) | `NOT_VERIFIED` | — |
+| `click` | 8.5.1 | transitiva | `BSD-3-Clause` (License-Expression) | `NOT_VERIFIED` | — |
+| `defusedxml` | 0.7.1 | transitiva | `PSFL` (License) | `NOT_VERIFIED` | — |
+| `doclang` | 0.11.0 | transitiva | `Apache-2.0` (License-Expression) | `NOT_VERIFIED` | — |
+| `docling-core` | 2.110.0 | transitiva | `MIT` (License-Expression) | `NOT_VERIFIED` | — |
+| `docling-ibm-models` | 4.0.6 | transitiva | `MIT` (License-Expression) | `NOT_VERIFIED` | — |
+| `docling-parse` | 7.29.1 | transitiva | `MIT` (License-Expression) | `NOT_VERIFIED` | — |
+| `docling-slim` | 2.159.1 | directa | `MIT` (License-Expression) | `NOT_VERIFIED` | — |
+| `filelock` | 4.7.0 | transitiva | `MIT` (License-Expression) | `NOT_VERIFIED` | — |
+| `filetype` | 1.2.0 | transitiva | `MIT` (License) | `NOT_VERIFIED` | — |
+| `fsspec` | 2026.9.0 | transitiva | `BSD-3-Clause` (License-Expression) | `NOT_VERIFIED` | — |
+| `hf-xet` | 1.8.2 | transitiva | `Apache-2.0` (License-Expression) | `NOT_VERIFIED` | — |
+| `huggingface-hub` | 2.8.0 | transitiva | `Apache-2.0` (License) | `NOT_VERIFIED` | — |
+| `jinja2` | 3.1.6 | transitiva | `BSD License` (classifier) | `NOT_VERIFIED` | — |
+| `jsonref` | 1.1.0 | transitiva | `MIT` (License) | `NOT_VERIFIED` | — |
+| `jsonschema` | 4.26.0 | transitiva | `MIT` (License-Expression) | `NOT_VERIFIED` | — |
+| `jsonschema-specifications` | 2025.9.1 | transitiva | `MIT` (License-Expression) | `NOT_VERIFIED` | — |
+| `kernels` | 0.19.3 | transitiva | `Apache-2.0` (License) | `NOT_VERIFIED` | — |
+| `langcodes` | 3.5.1 | transitiva | `MIT License` (classifier) | `NOT_VERIFIED` | — |
+| `latex2mathml` | 3.81.1 | transitiva | `MIT` (License) | `NOT_VERIFIED` | — |
+| `lxml` | 6.2.1 | transitiva | `BSD-3-Clause` (License) | `NOT_VERIFIED` | — |
+| `markdown-it-py` | 4.4.0 | transitiva | `MIT License` (classifier) | `NOT_VERIFIED` | — |
+| `marko` | 2.2.6 | transitiva | `MIT` (License) | `NOT_VERIFIED` | — |
+| `markupsafe` | 3.0.4 | transitiva | `BSD-3-Clause` (License-Expression) | `NOT_VERIFIED` | — |
+| `mdurl` | 0.1.2 | transitiva | `MIT License` (classifier) | `NOT_VERIFIED` | — |
+| `mpmath` | 1.3.0 | transitiva | `BSD` (License) | `NOT_VERIFIED` | — |
+| `networkx` | 3.7 | transitiva | `BSD-3-Clause` (License-Expression) | `NOT_VERIFIED` | — |
+| `numpy` | 2.5.5 | transitiva | `BSD-3-Clause AND 0BSD AND MIT AND Zlib AND CC0-1.0` (License-Expression) | `NOT_VERIFIED` | La rueda incluye OpenBLAS. `MANUAL_REVIEW` antes de redistribuir. |
+| `opencv-python-headless` | 5.1.0.95 | directa | `Apache 2.0` (License) | `NOT_VERIFIED` | La rueda incluye FFmpeg y otras bibliotecas (ver `LICENSE-3RD-PARTY.txt`). `MANUAL_REVIEW` antes de redistribuir. |
+| `pandas` | 3.1.2 | transitiva | `BSD-3-Clause` (License-Expression) | `NOT_VERIFIED` | — |
+| `pillow` | 13.0.0 | transitiva | `MIT-CMU` (License-Expression) | `NOT_VERIFIED` | La rueda incluye bibliotecas de imagen y tipografía. |
+| `psutil` | 7.2.2 | transitiva | `BSD-3-Clause` (License) | `NOT_VERIFIED` | — |
+| `pydantic-settings` | 2.16.4 | transitiva | `MIT` (License-Expression) | `NOT_VERIFIED` | — |
+| `python-dateutil` | 4.0.0 | transitiva | `BSD-3-Clause` (License-Expression) | `NOT_VERIFIED` | — |
+| `python-dotenv` | 1.2.4 | transitiva | `BSD-3-Clause` (License) | `NOT_VERIFIED` | — |
+| `pywin32` | 312 | transitiva | sin consultar | `NOT_VERIFIED` | Marcador de plataforma (Windows); no se instala en Linux ni se leyó su metadata. |
+| `referencing` | 0.37.0 | transitiva | `MIT` (License-Expression) | `NOT_VERIFIED` | — |
+| `regex` | 2026.12.19 | transitiva | `Apache-2.0 AND CNRI-Python` (License-Expression) | `NOT_VERIFIED` | — |
+| `rich` | 15.0.0 | transitiva | `MIT` (License) | `NOT_VERIFIED` | — |
+| `rpds-py` | 2026.9.1 | transitiva | `MIT` (License-Expression) | `NOT_VERIFIED` | — |
+| `rtree` | 1.4.1 | transitiva | `MIT` (License-Expression) | `NOT_VERIFIED` | — |
+| `safetensors` | 0.8.0 | transitiva | `Apache Software License` (classifier) | `NOT_VERIFIED` | — |
+| `scipy` | 1.18.1 | transitiva | `BSD License` (classifier) | `NOT_VERIFIED` | La rueda incluye OpenBLAS, `libgfortran` y `libquadmath`. `MANUAL_REVIEW` antes de redistribuir. |
+| `setuptools` | 84.2.1 | transitiva | `MIT` (License-Expression) | `NOT_VERIFIED` | — |
+| `shellingham` | 1.5.4 | transitiva | `ISC License` (License) | `NOT_VERIFIED` | — |
+| `soupsieve` | 4.1.6 | transitiva | `MIT` (License-Expression) | `NOT_VERIFIED` | — |
+| `sympy` | 1.14.0 | transitiva | `BSD` (License) | `NOT_VERIFIED` | — |
+| `tabulate` | 0.10.0 | transitiva | `MIT` (License-Expression) | `NOT_VERIFIED` | — |
+| `tokenizers` | 0.23.3 | transitiva | `Apache Software License` (classifier) | `NOT_VERIFIED` | — |
+| `tomlkit` | 0.15.3 | transitiva | `MIT` (License-Expression) | `NOT_VERIFIED` | — |
+| `torch` | 2.16.0 y 2.16.0+cpu | directa | `Apache-2.0 AND Apache-2.0 WITH LLVM-exception AND BSD-2-Clause AND BSD-3-Clause AND BSL-1.0 AND ISC AND MIT AND Zlib` (License-Expression) | `NOT_VERIFIED` | Rueda CPU desde el índice de PyTorch en Linux (`+cpu`); la rueda incluye `libgomp` y `libgfortran`. `MANUAL_REVIEW` antes de redistribuir. |
+| `torchvision` | 0.29.2 y 0.29.2+cpu | directa | `BSD` (License) | `NOT_VERIFIED` | Rueda CPU en Linux; incluye bibliotecas de imagen. |
+| `tqdm` | 4.70.2 | transitiva | `MPL-2.0 AND MIT` (License) | `NOT_VERIFIED` | Copyleft limitado (MPL-2.0). |
+| `transformers` | 5.27.1 | transitiva | `Apache 2.0 License` (License) | `NOT_VERIFIED` | — |
+| `typer` | 0.27.3 | transitiva | `MIT` (License-Expression) | `NOT_VERIFIED` | — |
+
+### Bibliotecas nativas incluidas en las ruedas nuevas
+
+La licencia declarada por un paquete no cubre necesariamente las bibliotecas que su rueda incluye. En la instalación Linux se observaron, entre otras: FFmpeg (LGPL según los avisos de `opencv-python-headless`), `libgfortran` y `libgomp` (GPL-3.0 con la excepción de la biblioteca de ejecución de GCC), `libquadmath` (LGPL) y OpenBLAS. No afecta a este repositorio, que no redistribuye ruedas; **una imagen de contenedor o un artefacto empaquetado sí las redistribuiría** y exige revisión previa (`MANUAL_REVIEW`).
+
+### Modelos descargados para PDF
+
+No forman parte del repositorio. Docling los descarga a la caché de Hugging Face de cada usuario en la primera conversión de un PDF. La licencia indicada es la que declara la ficha de cada modelo (`NOT_VERIFIED`):
+
+| Modelo | Revisión observada | Licencia declarada |
+|---|---|---|
+| `docling-project/docling-layout-heron` | `8f39ad3c0b4c58e9c2d2c84a38465abf757272d8` | `apache-2.0` |
+| `docling-project/docling-models` (TableFormer) | `fc0f2d45e2218ea24bce5045f58a389aed16dc23` | `cdla-permissive-2.0` |

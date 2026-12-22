@@ -119,7 +119,7 @@ Glosario mínimo de los datos del expediente sintético:
 
 ## 9. Tecnologías
 
-Python 3.12 · [uv](https://docs.astral.sh/uv/) · Pydantic · LangGraph · PostgreSQL 17 con `psycopg` (SQL parametrizado, sin ORM) · Docker Compose (solo para la base) · pytest · Ruff.
+Python 3.12 · [uv](https://docs.astral.sh/uv/) · Pydantic · LangGraph · Docling (ingesta V2.1) · PostgreSQL 17 con `psycopg` (SQL parametrizado, sin ORM) · Docker Compose (solo para la base) · pytest · Ruff.
 
 ## 10. Estructura del repositorio
 
@@ -127,11 +127,12 @@ Python 3.12 · [uv](https://docs.astral.sh/uv/) · Pydantic · LangGraph · Post
 src/financial_ai_copilot/   código del asistente (dominio, herramientas, grafo, evidencia)
 tests/
   unit/                     pruebas unitarias, incluidas test_postgres_adapters.py (dobles de conexión)
-  integration/              pruebas de grafo y 4 módulos de integración con PostgreSQL
+  integration/              pruebas de grafo y 6 módulos de integración con PostgreSQL
   pg_isolation.py           guarda: solo acepta una base aislada de pruebas
   pg_regulatory_support.py  utilidades de las pruebas regulatorias con PostgreSQL
   tools/run_isolated_pg_tests.sh   ejecuta la suite contra un contenedor PostgreSQL desechable
 docs/
+  v2_ingestion/             ingesta documental V2.1: guía y catálogo de fuentes
   regulatory_synthetic/     corpus normativo sintético (registros de fuentes y disposiciones)
   governance/               aptitud de uso sintética de las disposiciones
   adr/                      decisiones de arquitectura (ADR)
@@ -158,7 +159,7 @@ uv sync                    # crea el entorno con las dependencias fijadas en uv.
 ```bash
 uv run --no-sync python -m financial_ai_copilot.demo         # las dos herramientas
 uv run --no-sync python -m financial_ai_copilot.agent_demo   # el grafo con el modelo simulado
-uv run --no-sync pytest -q                                   # pruebas; los 4 módulos PostgreSQL de integración se omiten
+uv run --no-sync pytest -q                                   # pruebas; los 6 módulos PostgreSQL de integración se omiten
 uv run --no-sync ruff check .                                # lint
 uv run --no-sync ruff format --check .                       # formato, sin modificar archivos
 ```
@@ -177,7 +178,16 @@ uv run --no-sync --env-file .env python -m financial_ai_copilot.regulatory_demo
 
 `.env.example` es una **plantilla**: `POSTGRES_PASSWORD` está vacío a propósito. **No compartas ni versiones `.env`**. La imagen de PostgreSQL solo usa `POSTGRES_PASSWORD` al **inicializar** un volumen vacío. `db_setup`, `seed_demo` e `ingest_regulatory` son idempotentes y **escriben en la base**: ejecútalos solo contra tu base de demostración local.
 
-Las pruebas de integración con PostgreSQL exigen `TEST_DATABASE_URL` hacia una **base aislada y desechable** (nunca el `.env` de trabajo); una guarda (`tests/pg_isolation.py`) rechaza cualquier otro destino. Sin esa variable, los **cuatro módulos de integración con PostgreSQL se omiten** (`test_postgres_integration.py`, `test_postgres_regulatory_retrieval.py`, `test_postgres_regulatory_ingest.py` y `test_postgres_effective_date.py`). Las pruebas de `tests/unit/test_postgres_adapters.py` usan dobles de conexión y se ejecutan siempre.
+Las pruebas de integración con PostgreSQL exigen `TEST_DATABASE_URL` hacia una **base aislada y desechable** (nunca el `.env` de trabajo); una guarda (`tests/pg_isolation.py`) rechaza cualquier otro destino. Sin esa variable, los **seis módulos de integración con PostgreSQL se omiten** (`test_postgres_integration.py`, `test_postgres_regulatory_retrieval.py`, `test_postgres_regulatory_ingest.py`, `test_postgres_effective_date.py`, `test_postgres_v2_ingestion.py` y `test_postgres_v2_ingestion_states.py`). Las pruebas de `tests/unit/test_postgres_adapters.py` usan dobles de conexión y se ejecutan siempre.
+
+**Ingesta documental V2.1** (Docling y PostgreSQL): procesa los ocho documentos sintéticos del [benchmark V2](evals/v2/README.md) conservando la procedencia de cada elemento. Si detecta contenido que no pudo leer, el documento queda `NEEDS_REVIEW` o `BLOCKED`. `INGESTED` significa sin pérdidas conocidas, no contenido verificado ni integridad garantizada. No hay OCR, embeddings ni búsqueda todavía. Ver la [guía de ingesta](docs/v2_ingestion/README.md), que incluye cómo disponer de pgvector.
+
+```bash
+uv run --no-sync python -m financial_ai_copilot.ingestion validate
+uv run --no-sync python -m financial_ai_copilot.ingestion convert
+uv run --no-sync --env-file .env python -m financial_ai_copilot.ingestion ingest
+uv run --no-sync --env-file .env python -m financial_ai_copilot.ingestion verify
+```
 
 **Suite completa contra PostgreSQL aislado** (requiere Docker y la imagen `postgres:17` ya disponible en local, porque el script no la descarga):
 
@@ -197,6 +207,8 @@ DOCKER_BIN=docker bash tests/tools/run_isolated_pg_tests.sh
 > - **Suite completa con PostgreSQL 17.12:** 795 pruebas aprobadas, sin fallos ni omisiones. Son las 658 anteriores más 137 de integración.
 > - **G14.16:** dos ejecuciones completas y satisfactorias de esas mismas 795 pruebas sobre el código de `30bcb5e52ca34528aa81d79e993f79891b77fbd5`, con `tests/tools/run_isolated_pg_tests.sh`: un contenedor desechable, datos en `tmpfs` y sin volúmenes. Ver el [informe G14, §10](docs/experiments/G14-llm-evaluation.md#10-g1416-regresión-completa-con-postgresql-aislado).
 >
+> **Con la ingesta V2.1:** 993 pruebas aprobadas en una sola ejecución con PostgreSQL 17.12 y pgvector 1.0.0, sin omisiones. Con `postgres:17`, sin pgvector, 992 aprobadas y 1 omitida. Sin PostgreSQL, 766 aprobadas y 6 módulos omitidos. Sin los modelos de Docling en caché (como en CI), las conversiones de PDF se omiten: 967 aprobadas y 17 omisiones con pgvector, 748 y 15 sin PostgreSQL. El trabajo de PostgreSQL de CI usa la imagen de pgvector fijada por digest. Las cifras anteriores corresponden a V1.
+>
 > Las pruebas con PostgreSQL cubren la persistencia de expedientes, la recuperación de texto completo (diccionario `spanish`), la búsqueda por identificador, la ingesta idempotente, las restricciones SQL y el rollback, la operación temporal y el grafo sobre la base de datos.
 >
 > **No es una validación en producción. No se verificaron:** concurrencia, `statement_timeout`, rendimiento ni otras versiones de PostgreSQL. Tampoco se validó contra ningún corpus normativo real, que no forma parte del proyecto.
@@ -205,7 +217,7 @@ DOCKER_BIN=docker bash tests/tools/run_isolated_pg_tests.sh
 
 ## 12. Limitaciones conocidas
 
-**Lo que no existe:** LLM real, autenticación, API desplegada, trazas persistentes, memoria conversacional, ruta mixta (expediente + pregunta normativa), recuperación vectorial o híbrida, migraciones y pool de conexiones.
+**Lo que no existe:** LLM real, autenticación, API desplegada, trazas persistentes, memoria conversacional, ruta mixta (expediente + pregunta normativa), recuperación vectorial o híbrida, embeddings, OCR, migraciones de las tablas de V1 (la ingesta V2.1 tiene las suyas) y pool de conexiones.
 
 **Corpus sintético:** ninguna disposición, fecha, umbral o estado del corpus es una norma real. Los resultados de la ruta normativa demuestran los **controles** (elegibilidad, aptitud, citas, abstención), no el contenido de ninguna regulación. Una respuesta del asistente no puede leerse como asesoría legal ni como validación regulatoria.
 
@@ -221,4 +233,4 @@ DOCKER_BIN=docker bash tests/tools/run_isolated_pg_tests.sh
 
 **Licencia y dependencias:** el proyecto se publica bajo licencia MIT (ver [`LICENSE`](LICENSE)), con copyright de Martin Atagua. Las dependencias conservan sus propias licencias: su inventario, con las que quedan `NOT_VERIFIED`, está en [`docs/DEPENDENCY_LICENSE_INVENTORY.md`](docs/DEPENDENCY_LICENSE_INVENTORY.md). El inventario no es asesoría legal ni garantiza la compatibilidad de una redistribución concreta.
 
-**Imagen de PostgreSQL:** `compose.yaml` y el script de pruebas usan la etiqueta flotante `postgres:17`; la versión verificada fue 17.12.
+**Imagen de PostgreSQL:** `compose.yaml` y el script de pruebas usan por defecto la etiqueta flotante `postgres:17`, sin pgvector; la versión verificada fue 17.12.
