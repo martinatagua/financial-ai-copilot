@@ -31,6 +31,7 @@ consulta + AnalystContext
 | `temporal_signal.py` | Qué pide la consulta sobre otro momento |
 | `integrity.py` | Comprobación contra la fuente canónica de la V2.1 |
 | `providers.py` | Cohere v2, proveedores simulados y validaciones |
+| `boundary.py` | Frontera de salida de datos hacia proveedores externos (§12) |
 | `store.py`, `migrations/` | Migraciones, construcción idempotente y embeddings |
 | `search.py` | Autorización, las cuatro estrategias y la traza |
 | `ranking.py` | Deduplicación por sección y RRF |
@@ -57,11 +58,12 @@ $R search --dates-are-data "... julio de 2026 ..."   # la fecha de la consulta e
 $R evaluate-dev                            # sin autorización, solo A
 $R calibrate-dev                           # barrido léxico con DEV
 
-# Con autorización y COHERE_API_KEY en el entorno (llamadas de pago):
-$R embed --allow-paid-api
-$R search --strategy rerank --allow-paid-api "..."
-$R evaluate-dev --allow-paid-api
-$R compare-test --allow-paid-api           # TEST, las cuatro estrategias
+# Con COHERE_API_KEY en el entorno y las DOS autorizaciones: pagar y sacar datos sintéticos (§12).
+P="--allow-paid-api --allow-synthetic-data-egress"
+$R embed $P
+$R search --strategy rerank $P "..."
+$R evaluate-dev $P
+$R compare-test $P                         # TEST, las cuatro estrategias
 $R report --set test
 ```
 
@@ -70,7 +72,7 @@ $R report --set test
 * Cada `build`, `embed`, búsqueda y evaluación queda en `retrieval_runs` con un `run_id`.
 * La normalización v2 cambia el `index_id`: tras actualizar hay que volver a ejecutar `build`. Las unidades del índice anterior quedan sin uso. Los embeddings se identifican por el texto y el modelo, así que se reutilizan solo si el texto es idéntico.
 * En `CURRENT`, una consulta sobre otro momento de la política, o con una fecha que puede serlo, no recibe políticas, y tampoco con un `--as-of` que no cubra lo que nombra (§9): repítela con la fecha que pide, con `--all-versions` o, si la fecha solo describe datos, `--dates-are-data`.
-* Códigos de salida: 0 correcto, 1 configuración, benchmark o corpus, 2 base de datos, 3 proveedor o índice incompleto, 4 falta autorización o credencial.
+* Códigos de salida: 0 correcto, 1 configuración, benchmark o corpus, 2 base de datos, 3 proveedor, índice incompleto o contenido rechazado por la frontera de datos, 4 falta autorización o credencial.
 
 ## 3. Migraciones
 
@@ -100,7 +102,7 @@ En el corpus actual salen **50 unidades** (34 de texto, 16 tablas, 8 de ellas pr
 
 Dimensión 1536 (se pide explícitamente: el valor por defecto de la API es 2048), `float`, `truncate=NONE`. Pro y Fast comparten espacio vectorial según la [documentación de Cohere](https://docs.cohere.com/v2/docs/embeddings); cualquier otra combinación se rechaza, y los vectores de un modelo nunca se reutilizan para otro. Las unidades facturadas se registran tal como las devuelve la API; no se estiman costes.
 
-A Cohere se envía **solo el texto** de la consulta y de las unidades autorizadas. Los identificadores y la procedencia se quedan en local y se recuperan por posición.
+A Cohere se envía **solo el texto** de la consulta y de las unidades que la frontera de datos deja salir (§12). Los identificadores y la procedencia se quedan en local y se recuperan por posición.
 
 ## 6. Búsqueda léxica
 
@@ -217,9 +219,9 @@ Una fecha de datos no oculta una fecha normativa de la misma consulta: en «seg�
 | «hace varios meses» | cualquier día anterior al mes actual |
 | «hace tiempo» | cualquier día anterior a hoy |
 
-Los periodos calculados quedan en `relative_periods`.
+Los periodos calculados quedan en `SearchOutcome.temporal_signal.relative_periods`.
 
-**Confirmación de fechas de datos** (`dates_describe_data=True`; en la CLI, `--dates-are-data`). Convierte las fechas `UNKNOWN` de la consulta en `DATA_DATE`, en `CURRENT` y en `AS_OF`. **Nunca cambia una `POLICY_DATE`**, una versión ni una expresión como «versión anterior» o «regía». Es un parámetro de quien llama: el texto de la consulta y los documentos no pueden darla. Queda en `retrieval_runs` (`confirmed_dates`).
+**Confirmación de fechas de datos** (`dates_describe_data=True`; en la CLI, `--dates-are-data`). Convierte las fechas `UNKNOWN` de la consulta en `DATA_DATE`, en `CURRENT` y en `AS_OF`. **Nunca cambia una `POLICY_DATE`**, una versión ni una expresión como «versión anterior» o «regía». Es un parámetro de quien llama: el texto de la consulta y los documentos no pueden darla. En `retrieval_runs` queda que se confirmó y cuántas fechas (`counts.confirmed_dates`), no cuáles.
 
 Además, «versión anterior», «política antigua», «estaba vigente», «regía» o una versión que no rige en la fecha aplicada (`versión 1.0`, `v1.0`, `SYN-POL-CRED 1.0`) piden otro momento por sí solas.
 
@@ -317,7 +319,7 @@ Cada evaluación guarda una huella: configuración completa, `index_id`, version
 
 1. La verificación del corpus y la huella no cubren los vectores: pueden sobrescribirse sin que cambien.
 2. El informe generado no muestra la limitación temporal de `V2-DEV-008`; solo figura en este documento.
-3. `embed`, las consultas y el reranker pueden enviar a Cohere textos que no son del corpus sintético o documentos que ya no coinciden con su fuente: no se comprueba antes de enviar.
+3. La frontera de datos (§12) no puede comprobar que el texto de una consulta sea sintético: depende de quien lo escribe y lo autoriza.
 4. La evaluación calcula un solo resultado de `V2-DEV-008`, el de su plan temporal. No calcula un segundo resultado que permita separar el efecto de la vigencia del de la recuperación.
 5. El plan temporal se declara por conjunto, no por caso: basta declarar TEST para que se ejecute.
 6. Con más de una política, `policy_status` es global y no dice a cuál corresponde.
@@ -342,13 +344,61 @@ No admite otra configuración ni proveedor. Es una ayuda, no una garantía: otra
 
 ## 11. Observabilidad
 
-Cada búsqueda guarda en `retrieval_runs`: consulta, analista, expedientes permitidos, estrategia, filtros, contexto temporal, versiones de política buscadas y excluidas, candidatos, resultados por sección con sus referencias, ranking completo, modelos, dimensión, latencia por etapa, unidades facturadas y clase del error. Nunca credenciales. Las consultas se guardan en texto: con datos reales habría que decidir retención y acceso.
+Cada búsqueda guarda en `retrieval_runs`: identificador de la solicitud (`request_id`, el `run_id`), SHA-256 y longitud de la consulta, analista, expedientes permitidos, estrategia, filtros, contexto temporal, versiones de política buscadas y excluidas, candidatos, resultados por sección con sus referencias, ranking completo, modelos, dimensión, latencia por etapa, unidades facturadas y clase del error. Nunca credenciales.
+
+**El texto de la consulta no se guarda ni se registra**, porque es texto libre y puede nombrar a una persona real. Tampoco sus fragmentos:
+
+* de la señal temporal quedan el estado y cuántas fechas, versiones y expresiones se hallaron, no cuáles;
+* de cada resultado quedan cuántos términos y lexemas coincidieron, no cuáles;
+* la autorización de salida queda como operación, proveedor, modelo, decisión y código de motivo;
+* `--json` imprime esa misma traza; los errores de uso de la CLI no repiten los argumentos, y el `repr` de un resultado no incluye la consulta.
+
+La consulta sigue en memoria para buscar (`SearchOutcome.query`) y la CLI muestra a quien la escribió las fechas que dejan la pregunta sin resolver. Límites:
+
+* el SHA-256 de una consulta corta o previsible puede adivinarse probando textos: no anonimiza;
+* la consulta pasa por PostgreSQL como parámetro: un servidor configurado para registrar sentencias o parámetros la escribiría en su log;
+* como argumento de la CLI queda a la vista en el historial del shell y en la lista de procesos;
+* las ejecuciones guardadas antes de este cambio conservan el texto: no se purgan.
 
 ## 12. Proveedor y seguridad
 
 * La clave y los textos solo van a `https://api.cohere.com`. `CO_API_URL` con otro valor, otra `base_url`, un cliente que apunte a otro sitio o un transporte que siga redirecciones se rechazan antes de enviar texto.
-* Se exigen a la vez `COHERE_API_KEY` y `--allow-paid-api`.
+* Se exigen a la vez `COHERE_API_KEY`, `--allow-paid-api` (gasto) y `--allow-synthetic-data-egress` (salida de datos). Ninguna sustituye a otra.
 * Los errores llevan solo la clase y el código HTTP.
+
+**La demostración no está autorizada para procesar datos reales.** La frontera siguiente limita lo que sale a un corpus sintético concreto; no es un control de privacidad ni de clasificación de información.
+
+### Frontera de salida de datos
+
+`boundary.py` (`ProviderDataBoundary`) es el único punto que decide qué texto puede llegar a Cohere, en tres operaciones: embeddings de documentos, embedding de la consulta y reordenación. Los adaptadores `CohereEmbeddings` y `CohereReranker` no se construyen sin una frontera y solo aceptan textos que ella haya liberado para esa operación (y, al reordenar, para esa consulta). Una lista normal, una copia, un recorte, la liberación de otra frontera o un texto ajeno al corpus se rechazan antes de construir la petición. Los proveedores simulados se ejecutan en el proceso y no tienen frontera.
+
+**Allowlist documental.** Los ocho documentos canónicos: las entradas del catálogo de la V2.1 cuyo archivo figura, con el mismo SHA-256, en el manifiesto `FROZEN` del benchmark (`evals/v2/manifest.json`, `corpus/`). Ni el prefijo `SYN-`, ni el nombre del archivo, ni `trust_level`, ni `ingestion_status`, ni añadir una entrada al catálogo autorizan nada. Un documento puede estar bien ingerido y no poder salir.
+
+**Integridad.** En cada operación se vuelve a leer cada archivo canónico, se comprueba su hash, se convierte y se trocea, y se compara con PostgreSQL: versión, hash de fuente y de contenido, hash de los elementos guardados, ruta, formato, tipo, ámbito, expediente, confianza, origen, verificación, fechas, estado de ingesta y, por unidad, identificador, sección, clase, texto, hashes y elementos asociados. `verification_status=NOT_VERIFIED` es el valor canónico de un documento de expediente, no una señal de corrupción. No se corrige ni se reingiere nada. Si no se puede verificar, no sale.
+
+**Documentos (`embed`).** Se decide sobre todo el índice antes de la primera llamada. Si **una sola** unidad de un documento `INGESTED` no es elegible, **no se envía nada**: ningún lote, tampoco las unidades elegibles. Los documentos `NEEDS_REVIEW` o `BLOCKED` no forman parte del envío; los demás sí salen, y quedan anotados como rechazados. Los textos que se envían son exactamente los verificados.
+
+Consecuencia: un índice con cualquier documento ingerido ajeno al corpus no puede vectorizarse con Cohere. Las estrategias B, C y D de un analista que tenga unidades sin vector fallan (`IndexNotReady`).
+
+**Consultas.** La consulta también sale. `--allow-synthetic-data-egress` es la autorización del operador, independiente de la de gasto, y la construye la CLI: ningún texto de la consulta o de un documento puede darla. Se envía **solo la cadena de la consulta**: sin historial, expediente, documentos, notas, identidad del analista ni resultados de herramientas. La autorización **no verifica que la consulta sea sintética**; quien la escribe responde de ello. Un expediente no autorizado responde `NOT_FOUND_OR_DENIED` sin llegar a la frontera.
+
+**Reranking.** Cada candidato debe seguir autorizado para el analista cuando se emite la liberación, inmediatamente antes del envío, pertenecer al corpus, superar la integridad y coincidir texto por texto con la unidad verificada. El que no lo cumple **no entra en la petición ni en el resultado reordenado**, y queda en `trace["egress"]["rerank"]["excluded"]`; la CLI avisa de cuántos se excluyeron. Si no queda ninguno, la búsqueda falla. El reranker no puede añadir candidatos ni cambiar los filtros. La liberación para reordenar vale para **un solo envío**: se consume de forma atómica antes de construir la petición, aunque el proveedor falle después, y volver a enviar exige una liberación nueva, con la autorización leída otra vez. De dos usos simultáneos solo sale uno. Las liberaciones de `embed` y de consulta no cambian. Los reintentos internos del SDK reenvían la misma petición dentro de ese único envío. Así, un analista con un expediente fuera del corpus recibe, en la estrategia D con Cohere, solo lo que puede salir: A, B y C no envían candidatos.
+
+**Cuándo se comprueba la autorización.** Al emitir la liberación (`release_rerank`). La comprobación y la petición externa **no son una operación atómica**.
+
+* La búsqueda emite la liberación y la consume a continuación, de forma síncrona.
+* Una liberación emitida y todavía no consumida no vuelve a comprobar la autorización.
+* Una revocación posterior a la emisión puede caer en la pequeña ventana anterior al envío, y esa petición saldría.
+* La garantía corresponde a este flujo síncrono y a datos sintéticos. Si se introducen colas, ejecución asíncrona o reintentos propios, hay que volver a evaluarla.
+
+**Registro.** `retrieval_runs` guarda la decisión: en `embed`, documentos elegibles y rechazados con motivo, hashes, unidades afectadas y `ALLOWED` o `REFUSED`; en una búsqueda, la autorización de la consulta y las exclusiones del reranker. Los motivos son códigos (`NOT_IN_ALLOWLIST`, `VERSION_NOT_IN_ALLOWLIST`, `INGESTION_STATUS_*`, `CANONICAL_SOURCE_UNVERIFIABLE`, `SOURCE_HASH_MISMATCH`, `CONTENT_HASH_MISMATCH`, `ELEMENTS_MISMATCH`, `METADATA_MISMATCH:*`, `UNIT_WITHOUT_CANONICAL_MATCH`, `UNIT_ELEMENTS_MISMATCH`, `UNIT_CONTENT_MISMATCH`, `UNIT_NOT_VERIFIED`, `NOT_AUTHORIZED_FOR_ANALYST`), sin textos.
+
+**Lo que la frontera no cubre.**
+
+* El texto de la consulta (arriba).
+* Se fía del manifiesto, del catálogo y de los archivos del repositorio: quien pueda cambiarlos todos, o el código, puede cambiar lo que sale.
+* Protege las rutas del programa, no frente a código hostil dentro del mismo proceso, que podría usar el SDK directamente.
+* Los vectores guardados siguen fuera de la verificación y de la huella (§10).
 
 ## 13. Pruebas y CI
 
@@ -365,5 +415,5 @@ Las automáticas no usan red ni claves. El job sin PostgreSQL ejecuta además el
 * El límite de 50 candidatos se aplica antes de agrupar por sección.
 * La normalización son reglas sencillas en español.
 * Una búsqueda densa casi siempre devuelve vecinos: en B, C y D `NO_RESULTS` es raro.
-* Las consultas se guardan sin política de retención.
-* Una ejecución real envía el texto de los documentos a Cohere. Aquí son sintéticos.
+* De las consultas se guardan el hash y la longitud (§11), sin política de retención.
+* Una ejecución real envía a Cohere la consulta y el texto de las unidades del corpus sintético (§12). **No está autorizada para datos reales.**

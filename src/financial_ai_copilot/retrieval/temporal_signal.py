@@ -73,18 +73,23 @@ class TemporalSignal:
         return self.status in _UNANSWERABLE
 
     def record(self) -> dict[str, object]:
+        """What is kept of a search. The dates, versions and expressions are words of the query:
+        only how many there were is recorded."""
+        found = (
+            "mentioned_dates",
+            "policy_dates",
+            "data_dates",
+            "unclear_dates",
+            "confirmed_dates",
+            "relative_periods",
+            "mentioned_versions",
+            "cues",
+        )
         return {
             "status": self.status.value,
             "historical_reference": self.historical_reference,
             "context_required": self.context_required,
-            "mentioned_dates": list(self.mentioned_dates),
-            "policy_dates": list(self.policy_dates),
-            "data_dates": list(self.data_dates),
-            "unclear_dates": list(self.unclear_dates),
-            "confirmed_dates": list(self.confirmed_dates),
-            "relative_periods": [list(period) for period in self.relative_periods],
-            "mentioned_versions": list(self.mentioned_versions),
-            "cues": list(self.cues),
+            "counts": {name: len(getattr(self, name)) for name in found},
             "dates_describe_data": self.dates_describe_data,
             "applied": self.applied.record(),
         }

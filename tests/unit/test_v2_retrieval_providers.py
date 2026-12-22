@@ -8,23 +8,32 @@ import pytest
 
 from financial_ai_copilot.retrieval import __main__ as cli
 from financial_ai_copilot.retrieval import providers
-from v2_retrieval_support import CohereDouble, config
+from v2_retrieval_support import (
+    CohereDouble,
+    boundary,
+    cohere_embeddings,
+    cohere_reranker,
+    config,
+    released_documents,
+    released_rerank,
+)
 
 SECRET = "synthetic-secret-key"
 
 
 def test_documents_are_embedded_with_pro_and_queries_with_fast():
     double = CohereDouble()
-    embeddings = providers.CohereEmbeddings(double.client(), config())
+    embeddings = cohere_embeddings(double.client())
+    texts = released_documents(embeddings.boundary, 2)
 
-    documents = embeddings.embed(["uno", "dos"], input_type="search_document")
-    query = embeddings.embed(["tres"], input_type="search_query")
+    documents = embeddings.embed(texts, input_type="search_document")
+    query = embeddings.embed(embeddings.boundary.release_query("tres"), input_type="search_query")
 
     assert [body for _, body in double.requests] == [
         {
             "model": "embed-v5.0-pro",
             "input_type": "search_document",
-            "texts": ["uno", "dos"],
+            "texts": list(texts),
             "output_dimension": 1536,
             "embedding_types": ["float"],
             "truncate": "NONE",
@@ -49,16 +58,17 @@ def test_the_reranker_maps_each_result_to_a_candidate_position():
         {"index": 2, "relevance_score": 0.9},
         {"index": 0, "relevance_score": 0.4},
     ]
-    reranker = providers.CohereReranker(double.client(), config())
+    reranker = cohere_reranker(double.client())
+    texts = released_rerank(reranker.boundary, "consulta", 3)
 
-    response = reranker.rerank("consulta", ["a", "b", "c"], top_n=2)
+    response = reranker.rerank("consulta", texts, top_n=2)
 
     [(path, body)] = double.requests
     assert path == "/v2/rerank"
     assert body == {
         "model": "rerank-v5.0-pro",
         "query": "consulta",
-        "documents": ["a", "b", "c"],
+        "documents": list(texts),
         "top_n": 2,
         "max_tokens_per_doc": 4096,
     }
@@ -77,22 +87,21 @@ def test_the_reranker_maps_each_result_to_a_candidate_position():
 def test_a_rerank_answer_that_does_not_map_one_to_one_is_an_error(results):
     double = CohereDouble()
     double.rerank_results = results
-    reranker = providers.CohereReranker(double.client(), config())
+    reranker = cohere_reranker(double.client())
 
     with pytest.raises(providers.RerankError):
-        reranker.rerank("consulta", ["a", "b"], top_n=2)
+        reranker.rerank("consulta", released_rerank(reranker.boundary, "consulta"), top_n=2)
 
 
 @pytest.mark.parametrize("status", [401, 429, 500])
 def test_a_provider_failure_is_an_error_without_body_or_key(status):
     double = CohereDouble(status=status)
 
+    embeddings, reranker = cohere_embeddings(double.client()), cohere_reranker(double.client())
     with pytest.raises(providers.EmbeddingError) as embedding:
-        providers.CohereEmbeddings(double.client(), config()).embed(
-            ["texto"], input_type="search_query"
-        )
+        embeddings.embed(embeddings.boundary.release_query("texto"), input_type="search_query")
     with pytest.raises(providers.RerankError) as reranking:
-        providers.CohereReranker(double.client(), config()).rerank("q", ["a"], top_n=1)
+        reranker.rerank("q", released_rerank(reranker.boundary, "q", 1), top_n=1)
 
     for error in (embedding, reranking):
         assert f"HTTP {status}" in str(error.value)
@@ -101,12 +110,10 @@ def test_a_provider_failure_is_an_error_without_body_or_key(status):
 
 
 def test_a_vector_of_another_dimension_is_refused():
-    double = CohereDouble(dimension=1024)
+    embeddings = cohere_embeddings(CohereDouble(dimension=1024).client())
 
     with pytest.raises(providers.EmbeddingError, match="1024"):
-        providers.CohereEmbeddings(double.client(), config()).embed(
-            ["texto"], input_type="search_document"
-        )
+        embeddings.embed(released_documents(embeddings.boundary, 1), input_type="search_document")
 
 
 @pytest.mark.parametrize(
@@ -176,7 +183,8 @@ def test_the_official_endpoint_is_fixed_whatever_the_sdk_reads():
     client = real_client(double, {providers.ENDPOINT_VARIABLE: "https://api.cohere.com/"})
 
     providers.check_client(client)
-    providers.CohereEmbeddings(client, config()).embed(["uno"], input_type="search_query")
+    embeddings = cohere_embeddings(client)
+    embeddings.embed(embeddings.boundary.release_query("uno"), input_type="search_query")
 
     assert client._client_wrapper.get_base_url() == providers.OFFICIAL_BASE_URL
     assert len(double.requests) == 1
@@ -203,9 +211,9 @@ def test_a_client_pointing_elsewhere_receives_no_text():
     for adapter in (providers.CohereEmbeddings, providers.CohereReranker):
         for client in (other, object()):
             with pytest.raises(providers.EndpointNotAllowedError):
-                adapter(client, config())
+                adapter(client, config(), boundary())
 
-    swapped = providers.CohereEmbeddings(real_client(double), config())
+    swapped = cohere_embeddings(real_client(double))
     swapped._client = other
     with pytest.raises(providers.EndpointNotAllowedError):
         swapped.embed(["texto del expediente"], input_type="search_document")
@@ -214,17 +222,16 @@ def test_a_client_pointing_elsewhere_receives_no_text():
 
 def test_an_unusable_answer_keeps_what_it_billed_and_a_failed_call_does_not_guess():
     unusable = CohereDouble(dimension=1024)
+    embeddings = cohere_embeddings(unusable.client())
     with pytest.raises(providers.EmbeddingError) as embedding:
-        providers.CohereEmbeddings(unusable.client(), config()).embed(
-            ["texto"], input_type="search_query"
-        )
+        embeddings.embed(embeddings.boundary.release_query("texto"), input_type="search_query")
     unusable.rerank_results = [{"index": 9, "relevance_score": 1}]
+    reranker = cohere_reranker(unusable.client())
     with pytest.raises(providers.RerankError) as reranking:
-        providers.CohereReranker(unusable.client(), config()).rerank("q", ["a"], top_n=1)
+        reranker.rerank("q", released_rerank(reranker.boundary, "q", 1), top_n=1)
+    down = cohere_embeddings(CohereDouble(status=500).client())
     with pytest.raises(providers.EmbeddingError) as failed:
-        providers.CohereEmbeddings(CohereDouble(status=500).client(), config()).embed(
-            ["texto"], input_type="search_query"
-        )
+        down.embed(down.boundary.release_query("texto"), input_type="search_query")
 
     assert (embedding.value.operation, embedding.value.billed_units) == (
         "embed",

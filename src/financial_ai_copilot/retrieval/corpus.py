@@ -18,25 +18,13 @@ from psycopg.rows import dict_row
 from financial_ai_copilot.ingestion import catalog as catalogue
 from financial_ai_copilot.ingestion.conversion import convert
 from financial_ai_copilot.ingestion.model import content_sha256
+from financial_ai_copilot.retrieval.boundary import METADATA
 from financial_ai_copilot.retrieval.chunking import build_units
 from financial_ai_copilot.retrieval.config import RetrievalConfig, _digest
 from financial_ai_copilot.retrieval.normalize import exact_terms, search_text
 from financial_ai_copilot.retrieval.store import SCHEMA, _elements
 
 CORPUS_PREFIX = "evals/v2/corpus/"
-_METADATA = (
-    "source_path",
-    "source_format",
-    "document_type",
-    "document_scope",
-    "application_id",
-    "trust_level",
-    "origin",
-    "verification_status",
-    "published_at",
-    "effective_from",
-    "effective_to",
-)
 _UNIT_FIELDS = (
     "section_id",
     "section_path",
@@ -99,7 +87,7 @@ def expected_corpus(config: RetrievalConfig, manifest: dict) -> tuple[Documents,
             "ingestion_status": "INGESTED",
             "content_sha256": digest,
             "elements_sha256": digest,
-            **{field: _text(getattr(entry, field)) for field in _METADATA},
+            **{field: _text(getattr(entry, field)) for field in METADATA},
             "units": {
                 unit.retrieval_unit_id: {
                     "section_id": unit.section_id,
@@ -123,7 +111,7 @@ def stored_corpus(conn: psycopg.Connection, index_id: str) -> Documents:
     with conn.cursor(row_factory=dict_row) as cursor:
         rows = cursor.execute(
             f"SELECT document_id, document_version, source_sha256, ingestion_status, "
-            f"content_sha256, {', '.join(_METADATA)} FROM {SCHEMA}.documents ORDER BY 1, 2"
+            f"content_sha256, {', '.join(METADATA)} FROM {SCHEMA}.documents ORDER BY 1, 2"
         ).fetchall()
         for row in rows:
             key = (row["document_id"], row["document_version"])
@@ -140,7 +128,7 @@ def stored_corpus(conn: psycopg.Connection, index_id: str) -> Documents:
                 "ingestion_status": row["ingestion_status"],
                 "content_sha256": row["content_sha256"],
                 "elements_sha256": content_sha256(_elements(conn, *key)),
-                **{field: _text(row[field]) for field in _METADATA},
+                **{field: _text(row[field]) for field in METADATA},
                 "units": {
                     unit["retrieval_unit_id"]: {f: unit[f] for f in _UNIT_FIELDS} for unit in units
                 },

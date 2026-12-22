@@ -21,6 +21,11 @@ from financial_ai_copilot.ingestion import store as ingestion_store
 from financial_ai_copilot.ingestion.catalog import sha256_bytes
 from financial_ai_copilot.ingestion.model import ELEMENT_FIELDS, Element, content_sha256
 from financial_ai_copilot.retrieval import NORMALIZER_VERSION, SERIALIZER_VERSION
+from financial_ai_copilot.retrieval.boundary import (
+    EgressDeniedError,
+    EgressNotAuthorizedError,
+    read_persisted,
+)
 from financial_ai_copilot.retrieval.chunking import Unit, build_units
 from financial_ai_copilot.retrieval.config import DIMENSION, RetrievalConfig
 from financial_ai_copilot.retrieval.normalize import exact_terms, search_text
@@ -302,6 +307,7 @@ class EmbedReport:
     reused: int = 0
     calls: int = 0
     billed_units: dict[str, float] = field(default_factory=dict)
+    egress: dict[str, Any] | None = None  # the decision of the data boundary, if external
 
 
 def vector_literal(vector: list[float]) -> str:
@@ -352,13 +358,26 @@ def embed_index(
         pending = [(sha, content) for sha, content, stored in rows if stored is None]
         report.reused = len(rows) - len(pending)
         outcome.update(model=report.model, dimension=DIMENSION, input_type="search_document")
+        cleared = None
+        if boundary := provider.boundary:
+            # The whole index is decided before the first call: no batch goes out of a mixed one.
+            review = boundary.review(read_persisted(conn, index_id))
+            report.egress = outcome["egress"] = review.record()
+            try:
+                cleared = boundary.release_documents(review, [sha for sha, _ in pending])
+            except (EgressDeniedError, EgressNotAuthorizedError) as exc:
+                outcome["egress"]["decision"] = "REFUSED"
+                exc.record = outcome["egress"]
+                raise
+            outcome["egress"]["decision"] = "ALLOWED"
         size = config.embedding.batch_size
         for start in range(0, len(pending), size):
             batch = pending[start : start + size]
             report.calls += 1
             outcome.update(calls=report.calls, billed_units=report.billed_units)
+            texts = [c for _, c in batch] if cleared is None else cleared.batch(start, size)
             try:
-                response = provider.embed([c for _, c in batch], input_type="search_document")
+                response = provider.embed(texts, input_type="search_document")
             except ProviderError as exc:
                 _add(report.billed_units, exc.billed_units or {})
                 outcome["provider_error"] = {

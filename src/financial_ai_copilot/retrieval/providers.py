@@ -20,6 +20,14 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol
 
+from financial_ai_copilot.retrieval.boundary import (
+    EMBED_DOCUMENTS,
+    EMBED_QUERY,
+    RERANK,
+    AuthorizationRequiredError,
+    EgressDeniedError,
+    ProviderDataBoundary,
+)
 from financial_ai_copilot.retrieval.config import DIMENSION, RetrievalConfig
 from financial_ai_copilot.retrieval.normalize import search_text
 
@@ -63,7 +71,7 @@ class EndpointNotAllowedError(ProviderError):
     """Something tried to send the key or the documents to another server."""
 
 
-class CredentialsRequiredError(RuntimeError):
+class CredentialsRequiredError(AuthorizationRequiredError):
     """The real provider cannot be used: authorisation or credential is missing."""
 
 
@@ -92,6 +100,7 @@ class EmbeddingProvider(Protocol):
     name: str
     index_model: str
     query_model: str
+    boundary: ProviderDataBoundary | None  # None: in process, nothing leaves
 
     def embed(self, texts: Sequence[str], *, input_type: InputType) -> EmbeddingResponse: ...
 
@@ -99,6 +108,7 @@ class EmbeddingProvider(Protocol):
 class Reranker(Protocol):
     name: str
     model: str
+    boundary: ProviderDataBoundary | None
 
     def rerank(self, query: str, documents: Sequence[str], *, top_n: int) -> RerankResponse: ...
 
@@ -225,18 +235,32 @@ def _billed(response: Any) -> dict[str, float]:
     return {k: v for k, v in units.model_dump().items() if isinstance(v, int | float)}
 
 
+def _check_boundary(boundary: ProviderDataBoundary) -> None:
+    if not isinstance(boundary, ProviderDataBoundary):
+        raise EgressDeniedError("an external provider needs a ProviderDataBoundary")
+
+
 class CohereEmbeddings:
     name = "cohere"
 
-    def __init__(self, client: Any, config: RetrievalConfig) -> None:
+    def __init__(
+        self, client: Any, config: RetrievalConfig, boundary: ProviderDataBoundary
+    ) -> None:
         check_client(client)
+        _check_boundary(boundary)
         self._client = client
+        self.boundary = boundary
         self.index_model: str = config.embedding.index_model
         self.query_model: str = config.embedding.query_model
         check_compatible(self.index_model, self.query_model)
 
     def embed(self, texts: Sequence[str], *, input_type: InputType) -> EmbeddingResponse:
         check_client(self._client)
+        operations = {"search_document": EMBED_DOCUMENTS, "search_query": EMBED_QUERY}
+        _check_boundary(self.boundary)
+        if input_type not in operations:
+            raise EgressDeniedError("nothing was sent: unknown input type")
+        self.boundary.check(texts, operations[input_type])  # before any request exists
         model = self.index_model if input_type == "search_document" else self.query_model
         response = None
         try:
@@ -263,14 +287,20 @@ class CohereEmbeddings:
 class CohereReranker:
     name = "cohere"
 
-    def __init__(self, client: Any, config: RetrievalConfig) -> None:
+    def __init__(
+        self, client: Any, config: RetrievalConfig, boundary: ProviderDataBoundary
+    ) -> None:
         check_client(client)
+        _check_boundary(boundary)
         self._client = client
+        self.boundary = boundary
         self.model: str = config.rerank.model
         self._max_tokens = config.rerank.max_tokens_per_doc
 
     def rerank(self, query: str, documents: Sequence[str], *, top_n: int) -> RerankResponse:
         check_client(self._client)
+        _check_boundary(self.boundary)
+        self.boundary.check(documents, RERANK, query=query)
         response = None
         try:
             response = self._client.rerank(
@@ -306,6 +336,7 @@ class SimulatedEmbeddings:
     name = "simulated"
     index_model = "simulated-embed-pro"
     query_model = "simulated-embed-fast"
+    boundary = None  # in process
 
     def embed(self, texts: Sequence[str], *, input_type: InputType) -> EmbeddingResponse:
         model = self.index_model if input_type == "search_document" else self.query_model
@@ -327,6 +358,7 @@ class SimulatedReranker:
 
     name = "simulated"
     model = "simulated-rerank"
+    boundary = None
 
     def rerank(self, query: str, documents: Sequence[str], *, top_n: int) -> RerankResponse:
         wanted = set(_features(query))

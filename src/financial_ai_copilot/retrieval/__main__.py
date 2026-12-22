@@ -2,19 +2,21 @@
 
     uv run --no-sync --env-file .env python -m financial_ai_copilot.retrieval check
     ... retrieval build
-    ... retrieval embed --allow-paid-api
+    ... retrieval embed --allow-paid-api --allow-synthetic-data-egress
     ... retrieval search --strategy lexical "plazo máximo para capital de trabajo"
     ... retrieval search --as-of 2026-07-01 "vigencia de la visita de campo"
     ... retrieval search --all-versions "plazo máximo para capital de trabajo"
-    ... retrieval search --strategy rerank --allow-paid-api "..."
+    ... retrieval search --strategy rerank --allow-paid-api --allow-synthetic-data-egress "..."
     ... retrieval evaluate-dev
     ... retrieval calibrate-dev
-    ... retrieval compare-test --allow-paid-api
+    ... retrieval compare-test --allow-paid-api --allow-synthetic-data-egress
     ... retrieval report --set dev
 
-Real Cohere calls are paid: they need ``--allow-paid-api`` and ``COHERE_API_KEY``. With
-``--provider simulated`` embeddings and reranking are offline stand-ins that exercise the
-pipeline and measure nothing. The analyst is a setting of the server process
+Real Cohere calls need ``COHERE_API_KEY`` and two separate authorisations: ``--allow-paid-api``
+(they are paid) and ``--allow-synthetic-data-egress`` (the query and synthetic texts leave this
+machine). Only the canonical synthetic corpus, verified against its files, can be sent (see
+``boundary.py``). With ``--provider simulated`` embeddings and reranking are offline stand-ins
+that exercise the pipeline and measure nothing. The analyst is a setting of the server process
 (``FAC_ANALYST_ID``, by default the demo analyst), never part of a query.
 
 Policies are searched as of the date of the server (CURRENT) unless ``--as-of`` or
@@ -34,6 +36,7 @@ unfinished index, 4 credentials or authorisation required.
 import argparse
 import json
 import os
+import re
 import sys
 import uuid
 from pathlib import Path
@@ -50,6 +53,11 @@ from financial_ai_copilot.retrieval import (
     fingerprint,
     providers,
     store,
+)
+from financial_ai_copilot.retrieval.boundary import (
+    AuthorizationRequiredError,
+    EgressDeniedError,
+    ProviderDataBoundary,
 )
 from financial_ai_copilot.retrieval.config import (
     DEFAULT_CONFIG,
@@ -78,19 +86,32 @@ def _temporal(args) -> TemporalContext:
     return TemporalContext.all_versions() if args.all_versions else TemporalContext.current()
 
 
-def _providers(
-    config: RetrievalConfig, name: str, authorized: bool
+def _cohere(
+    config: RetrievalConfig, args
 ) -> tuple[providers.EmbeddingProvider, providers.Reranker]:
-    if name == "simulated":
+    """Two separate decisions of the operator: to pay, and to let synthetic data leave. Both come
+    from the command line, never from a document or a query."""
+    client = providers.cohere_client(authorized=args.allow_paid_api)
+    boundary = ProviderDataBoundary(config, egress_authorized=args.allow_synthetic_data_egress)
+    boundary.require_egress()
+    return (
+        providers.CohereEmbeddings(client, config, boundary),
+        providers.CohereReranker(client, config, boundary),
+    )
+
+
+def _providers(
+    config: RetrievalConfig, args
+) -> tuple[providers.EmbeddingProvider, providers.Reranker]:
+    if args.provider == "simulated":
         return providers.SimulatedEmbeddings(), providers.SimulatedReranker()
-    client = providers.cohere_client(authorized=authorized)
-    return providers.CohereEmbeddings(client, config), providers.CohereReranker(client, config)
+    return _cohere(config, args)
 
 
 def _retriever(config, strategy: Strategy, args) -> Retriever:
     embeddings = reranker = None
     if strategy.needs_embeddings:
-        embeddings, reranker = _providers(config, args.provider, args.allow_paid_api)
+        embeddings, reranker = _providers(config, args)
     return Retriever(conninfo_from_env(), config, embeddings=embeddings, reranker=reranker)
 
 
@@ -170,7 +191,7 @@ def _build(config: RetrievalConfig, args) -> int:
 
 
 def _embed(config: RetrievalConfig, args) -> int:
-    embeddings, _ = _providers(config, args.provider, args.allow_paid_api)
+    embeddings, _ = _providers(config, args)
     with _connect() as conn:
         report = store.embed_index(conn, config, embeddings)
     print(
@@ -178,6 +199,11 @@ def _embed(config: RetrievalConfig, args) -> int:
         f"reutilizados, {report.calls} llamadas, unidades facturadas "
         f"{report.billed_units or 'no informadas'}"
     )
+    if report.egress:
+        print(
+            f"Frontera de datos: {len(report.egress['eligible'])} documentos elegibles, "
+            f"{len(report.egress['rejected'])} rechazados (fuera del envío)."
+        )
     if args.provider == "simulated":
         print("Proveedor simulado: estos vectores no son semánticos.")
     return 0
@@ -272,6 +298,12 @@ def _search(config: RetrievalConfig, args) -> int:
             f"Candidatos: {len(outcome.ranked)}, examinados {outcome.candidates_examined}; "
             f"latencia ms {outcome.trace['latency_ms']}"
         )
+        rerank = outcome.trace.get("egress", {}).get("rerank", {})
+        if excluded := rerank.get("excluded"):
+            print(
+                f"Excluidos del reordenamiento externo por la frontera de datos: {len(excluded)} "
+                "unidades (motivos en --json)."
+            )
         if args.provider == "simulated" and strategy.needs_embeddings:
             print("Proveedor simulado: el orden no refleja calidad semántica.")
     return 0
@@ -365,7 +397,10 @@ def _evaluate(
     path = _save(report, output)
     print(evaluation.ablation_table(report))
     if pending:
-        print(f"{PENDING}: sin ejecutar {', '.join(pending)} (--allow-paid-api y COHERE_API_KEY).")
+        print(
+            f"{PENDING}: sin ejecutar {', '.join(pending)} (--allow-paid-api, "
+            "--allow-synthetic-data-egress y COHERE_API_KEY)."
+        )
     print(f"run_id {run_id}: huella {experiment['digest'][:12]}; detalle por caso en {path}")
     errors = sum(v["run"]["execution_error_count"] for v in report["strategies"].values())
     return 3 if errors else 0
@@ -377,7 +412,7 @@ def _evaluate_dev(config: RetrievalConfig, args) -> int:
         strategy = Strategy(value.strip())
         try:
             retrievers[strategy] = _retriever(config, strategy, args)
-        except providers.CredentialsRequiredError as exc:
+        except AuthorizationRequiredError as exc:
             print(f"{strategy.label} {strategy}: {exc}", file=sys.stderr)
             pending.append(strategy.value)
     if not retrievers:
@@ -427,9 +462,7 @@ def _check_test_gates(conn: psycopg.Connection, experiment: dict) -> None:
 
 def _compare_test(config: RetrievalConfig, args) -> int:
     """The four strategies with real providers and the preselected configuration, or nothing."""
-    client = providers.cohere_client(authorized=args.allow_paid_api)
-    embeddings = providers.CohereEmbeddings(client, config)
-    reranker = providers.CohereReranker(client, config)
+    embeddings, reranker = _cohere(config, args)
     if "test" not in evaluation.load_temporal_plan().declared_sets:
         raise ConfigError(
             "the temporal contexts of TEST are not declared: read its questions (not its "
@@ -482,8 +515,20 @@ def _report(config: RetrievalConfig, args) -> int:
     return 0
 
 
+class _Parser(argparse.ArgumentParser):
+    """A usage error must not repeat the arguments: one of them is the query."""
+
+    def error(self, message: str) -> None:
+        safe = (
+            r"the following arguments are required: [\w ,-]+|argument [-\w]+: expected .*argument"
+        )
+        if not re.fullmatch(safe, message):
+            message = "argumentos no válidos (no se repiten: pueden contener la consulta); --help"
+        super().error(message)
+
+
 def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = _Parser(
         prog="financial_ai_copilot.retrieval",
         description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -502,6 +547,11 @@ def _parser() -> argparse.ArgumentParser:
                 "--allow-paid-api",
                 action="store_true",
                 help="authorise real, paid Cohere calls",
+            )
+            sub.add_argument(
+                "--allow-synthetic-data-egress",
+                action="store_true",
+                help="authorise sending the synthetic corpus and the query to Cohere",
             )
         if output:
             sub.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
@@ -540,9 +590,20 @@ def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     try:
         return args.handler(load_config(args.config), args)
-    except providers.CredentialsRequiredError as exc:
+    except AuthorizationRequiredError as exc:  # credential, spending or data egress
         print(str(exc), file=sys.stderr)
         return 4
+    except EgressDeniedError as exc:
+        print(f"Frontera de datos: {exc}", file=sys.stderr)
+        for item in [*exc.record.get("rejected", []), *exc.record.get("excluded", [])]:
+            units = item.get("units", [item.get("unit")])
+            print(
+                f"  {item['document_id']}/{item['version']} {','.join(item['reasons'])} "
+                f"fuente {item['source_sha256'][:12]} contenido {item['content_sha256'][:12]} "
+                f"unidades: {', '.join(units) or 'ninguna'}",
+                file=sys.stderr,
+            )
+        return 3
     except (
         ConfigError,
         DatabaseConfigError,

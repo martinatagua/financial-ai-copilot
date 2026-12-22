@@ -40,6 +40,8 @@ from v2_retrieval_support import (
     RecordingReranker,
     add_document,
     build_and_embed,
+    cohere_embeddings,
+    cohere_reranker,
     config,
     reset_database,
     two_file_root,
@@ -106,6 +108,13 @@ def mutable(indexed):
 
 @pytest.fixture
 def vector(indexed):
+    if not _has_vector():
+        pytest.skip("pgvector is not installed on this server")
+
+
+@pytest.fixture
+def canonical_vector(canonical):
+    """An external provider only works over the canonical corpus."""
     if not _has_vector():
         pytest.skip("pgvector is not installed on this server")
 
@@ -216,9 +225,9 @@ def test_another_chunking_reuses_the_embeddings_of_identical_text(vector, mutabl
     assert _one("SELECT count(*) FROM v2_ingestion.retrieval_indexes") == 2
 
 
-def test_the_vectors_of_another_model_are_never_reused(vector, mutable):
+def test_the_vectors_of_another_model_are_never_reused(canonical_vector):
     double = CohereDouble()
-    cohere = providers.CohereEmbeddings(double.client(), CONFIG)
+    cohere = cohere_embeddings(double.client())
     search = retriever(embeddings=cohere)
 
     with pytest.raises(store.IndexNotReadyError, match=r"embed-v5\.0-pro"):
@@ -235,8 +244,8 @@ def test_the_vectors_of_another_model_are_never_reused(vector, mutable):
     assert double.requests[-1][1]["input_type"] == "search_query"
 
 
-def test_a_vector_of_the_wrong_dimension_is_never_stored(vector, mutable):
-    wrong = providers.CohereEmbeddings(CohereDouble(dimension=1024).client(), CONFIG)
+def test_a_vector_of_the_wrong_dimension_is_never_stored(canonical_vector):
+    wrong = cohere_embeddings(CohereDouble(dimension=1024).client())
     with _connect() as conn:
         with pytest.raises(providers.EmbeddingError):
             store.embed_index(conn, CONFIG, wrong)
@@ -366,7 +375,7 @@ def test_hybrid_keeps_both_ranks_and_the_rrf_constant(vector):
 
 def test_rerank_sends_only_text_and_maps_the_answer_back(vector):
     double = CohereDouble()
-    reranker = providers.CohereReranker(double.client(), CONFIG)
+    reranker = cohere_reranker(double.client())
 
     outcome = retriever(reranker=reranker).search(
         "ventas netas", context=ANA, strategy=Strategy.RERANK, temporal=NOW
@@ -387,16 +396,14 @@ def test_rerank_sends_only_text_and_maps_the_answer_back(vector):
         (Strategy.RERANK, "reranker", providers.RerankError),
     ],
 )
-def test_a_provider_failure_raises_and_is_recorded(vector, mutable, strategy, broken, error):
+def test_a_provider_failure_raises_and_is_recorded(canonical_vector, strategy, broken, error):
     client = CohereDouble(status=500).client()
     if broken == "embeddings":
         with _connect() as conn:
-            store.embed_index(
-                conn, CONFIG, providers.CohereEmbeddings(CohereDouble().client(), CONFIG)
-            )
-        search = retriever(embeddings=providers.CohereEmbeddings(client, CONFIG))
+            store.embed_index(conn, CONFIG, cohere_embeddings(CohereDouble().client()))
+        search = retriever(embeddings=cohere_embeddings(client))
     else:
-        search = retriever(reranker=providers.CohereReranker(client, CONFIG))
+        search = retriever(reranker=cohere_reranker(client))
 
     with pytest.raises(error, match="HTTP 500"):
         search.search("ventas", context=ANA, strategy=strategy, temporal=NOW)
@@ -598,13 +605,13 @@ def test_isolation_between_two_files_and_two_analysts(
         assert not [m for m in foreign_markers for text in documents if m in text]
     assert all(texts == [query] for _, texts in embeddings.calls)
 
-    # The persisted trace. The query is what the analyst typed, so it is left out.
+    # The persisted trace, found by the hash of the query: the text itself is not stored.
     with _connect() as conn:
         traces = conn.execute(
-            "SELECT outcome - 'query' FROM v2_ingestion.retrieval_runs "
-            "WHERE run_type = 'SEARCH' AND outcome ->> 'query' = %s "
+            "SELECT outcome FROM v2_ingestion.retrieval_runs "
+            "WHERE run_type = 'SEARCH' AND outcome -> 'query' ->> 'sha256' = %s "
             "AND outcome ->> 'analyst_id' = %s",
-            (query, analyst.analyst_id),
+            (hashlib.sha256(query.encode()).hexdigest(), analyst.analyst_id),
         ).fetchall()
     assert len(traces) >= len(strategies())
     persisted = json.dumps(traces, ensure_ascii=False)
@@ -808,16 +815,17 @@ def test_compare_test_stops_before_any_query(vector, command_line, monkeypatch, 
         evaluation, "load_cases", lambda name: loaded.append(name) or original(name)
     )
 
+    paid_and_egress = ["compare-test", "--allow-paid-api", "--allow-synthetic-data-egress"]
     # The temporal contexts of TEST are not declared.
-    assert cli.main(["compare-test", "--allow-paid-api"]) == 1
+    assert cli.main(paid_and_egress) == 1
     assert "not declared" in capsys.readouterr().err
 
     declared = evaluation.load_temporal_plan().model_copy(update={"declared_sets": ["dev", "test"]})
     monkeypatch.setattr(evaluation, "load_temporal_plan", lambda: declared)
     with _connect() as conn:
-        store.embed_index(conn, CONFIG, providers.CohereEmbeddings(client, CONFIG))
+        store.embed_index(conn, CONFIG, cohere_embeddings(client))
     embedded = len(double.requests)
-    assert cli.main(["compare-test", "--allow-paid-api"]) == 1
+    assert cli.main(paid_and_egress) == 1
     assert capsys.readouterr().err  # no DEV evaluation of this experiment, or a dirty tree
 
     assert len(double.requests) == embedded and loaded == []
@@ -1134,9 +1142,9 @@ def test_stored_vectors_of_another_space_stop_before_paying(vector, mutable):
     [({"dimension": 1024}, {"input_tokens": 7}), ({"status": 500}, {})],
 )
 def test_a_failed_embedding_run_records_the_call_and_what_is_known_of_its_cost(
-    vector, mutable, double, billed
+    canonical_vector, double, billed
 ):
-    provider = providers.CohereEmbeddings(CohereDouble(**double).client(), CONFIG)
+    provider = cohere_embeddings(CohereDouble(**double).client())
     with _connect() as conn, pytest.raises(providers.EmbeddingError):
         store.embed_index(conn, CONFIG, provider)
 
@@ -1149,16 +1157,13 @@ def test_a_failed_embedding_run_records_the_call_and_what_is_known_of_its_cost(
     }
 
 
-def test_a_failed_rerank_keeps_the_units_billed_before(vector, mutable):
+def test_a_failed_rerank_keeps_the_units_billed_before(canonical_vector):
     double = CohereDouble()
     double.rerank_results = [{"index": 999, "relevance_score": 1}]
     client = double.client()
     with _connect() as conn:
-        store.embed_index(conn, CONFIG, providers.CohereEmbeddings(client, CONFIG))
-    search = retriever(
-        embeddings=providers.CohereEmbeddings(client, CONFIG),
-        reranker=providers.CohereReranker(client, CONFIG),
-    )
+        store.embed_index(conn, CONFIG, cohere_embeddings(client))
+    search = retriever(embeddings=cohere_embeddings(client), reranker=cohere_reranker(client))
 
     with pytest.raises(providers.RerankError) as failed:
         search.search("ventas", context=ANA, strategy=Strategy.RERANK, temporal=NOW)
@@ -1540,9 +1545,22 @@ def test_a_financial_date_leaves_the_current_policy_in_place(indexed):
 def test_generic_data_dates_are_confirmed_by_the_consumer(indexed):
     _assert_unanswered(GENERIC_DATA, NOW, "AMBIGUOUS")
     _assert_answered(GENERIC_DATA, NOW, "2.0", confirm=True)
-    persisted = _last_run("SEARCH")[1]["temporal_signal"]
-    assert persisted["confirmed_dates"] == persisted["data_dates"] == ["2026-07"]
-    assert persisted["policy_dates"] == []
+    persisted = _last_run("SEARCH")[1]["temporal_signal"]["counts"]  # how many, never which
+    assert persisted["confirmed_dates"] == persisted["data_dates"] == 1
+    assert persisted["policy_dates"] == 0
+    signal = (
+        retriever()
+        .search(
+            GENERIC_DATA,
+            context=ANA,
+            strategy=Strategy.LEXICAL,
+            temporal=NOW,
+            dates_describe_data=True,
+            record=False,
+        )
+        .temporal_signal
+    )
+    assert signal.confirmed_dates == signal.data_dates == ("2026-07",)
 
 
 def test_the_command_line_counts_relative_dates_from_the_server_date(command_line, capsys):

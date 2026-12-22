@@ -20,6 +20,7 @@ filters are bound parameters taken from the context alone. ``trust_level`` and
 ``verification_status`` travel with every result.
 """
 
+import hashlib
 import re
 import time
 from collections.abc import Callable
@@ -31,6 +32,14 @@ from typing import Any
 import psycopg
 from psycopg.rows import dict_row
 
+from financial_ai_copilot.retrieval.boundary import (
+    EMBED_QUERY,
+    POLICY,
+    RERANK,
+    EgressDeniedError,
+    EgressNotAuthorizedError,
+    read_persisted,
+)
 from financial_ai_copilot.retrieval.config import RetrievalConfig
 from financial_ai_copilot.retrieval.integrity import CanonicalSources
 from financial_ai_copilot.retrieval.normalize import exact_terms, search_text
@@ -403,7 +412,7 @@ def vector_search(
 class SearchOutcome:
     status: SearchStatus
     strategy: Strategy
-    query: str
+    query: str = field(repr=False)  # in memory only: never logged or stored
     ranked: list[Scored] = field(default_factory=list)  # units in rank order, at most 50
     sections: list[tuple[str, Scored]] = field(default_factory=list)  # first five distinct
     candidates_examined: int = 0
@@ -411,7 +420,7 @@ class SearchOutcome:
     trace: dict[str, Any] = field(default_factory=dict)
     temporal: TemporalContext | None = None
     policy_status: PolicyStatus | None = None  # None: nothing was searched
-    temporal_signal: TemporalSignal | None = None  # what the query asks about time
+    temporal_signal: TemporalSignal | None = field(default=None, repr=False)  # about time
     policy: PolicyAssessment | None = None  # the versions at the reference date
     dates_describe_data: bool = False  # what the consumer confirmed
 
@@ -442,7 +451,16 @@ def _result_record(
         "validity_status": unit.validity_status,
         "temporal_mode": temporal.mode.value,
         "reference_date": temporal.reference_date.isoformat(),
-        **item.detail,
+        **_recorded_detail(item.detail),
+    }
+
+
+def _recorded_detail(detail: dict[str, Any]) -> dict[str, Any]:
+    """The words that matched are words of the query: only their number is kept."""
+    matched = {"matched_terms": "matched_term_count", "matched_lexemes": "matched_lexeme_count"}
+    return {
+        matched.get(name, name): len(value) if name in matched else value
+        for name, value in detail.items()
     }
 
 
@@ -557,7 +575,11 @@ class Retriever:
             raise IndexNotReadyError("rerank needs a reranker")
 
         trace: dict[str, Any] = {
-            "query": query,
+            # Never the text: a query is free text and may name a real person.
+            "query": {
+                "sha256": hashlib.sha256(query.encode("utf-8")).hexdigest(),
+                "characters": len(query),
+            },
             "analyst_id": context.analyst_id,
             "strategy": strategy.value,
             "filters": {
@@ -578,7 +600,7 @@ class Retriever:
         if record:
             with psycopg.connect(self._conninfo, autocommit=True) as conn:
                 run_id = start_run(conn, "SEARCH", filters["index_id"], self.settings(strategy))
-        outcome.run_id = run_id
+        outcome.run_id = trace["request_id"] = run_id
         started = self._clock()
         try:
             self._run(outcome, filters)
@@ -592,6 +614,8 @@ class Retriever:
                 }
                 if exc.billed_units is not None:
                     trace["billed_units"][exc.operation] = exc.billed_units
+            if isinstance(exc, EgressDeniedError | EgressNotAuthorizedError):
+                trace.setdefault("egress", {"policy": POLICY})["refused"] = exc.record
             exc.search_trace = trace  # so that an evaluation keeps what was already billed
             self._close(run_id, "FAILED", trace)
             raise
@@ -682,8 +706,19 @@ class Retriever:
         if strategy.needs_embeddings:
             provider = self.embeddings
             space = check_compatible(provider.index_model, provider.query_model)
+            texts = [outcome.query]
+            if boundary := provider.boundary:
+                decision = {
+                    "operation": EMBED_QUERY,
+                    "provider": provider.name,
+                    "model": provider.query_model,
+                    "decision": "REFUSED",
+                }
+                trace["egress"] = {"policy": POLICY, "query": decision}
+                texts = boundary.release_query(outcome.query)
+                decision.update(decision="ALLOWED", authorization="operator, synthetic data egress")
             with self._timed(timings, "query_embedding"):
-                response = provider.embed([outcome.query], input_type="search_query")
+                response = provider.embed(texts, input_type="search_query")
             trace["billed_units"]["embed"] = response.billed_units
             check_vectors(response.vectors, 1)
             vector = response.vectors[0]
@@ -727,7 +762,7 @@ class Retriever:
             trace["rrf"] = {"k": config.rrf.k, "fused_sections": len(fused)}
             ranked = [f.as_scored() for f in fused][: config.max_candidates]
             if strategy is Strategy.RERANK and fused:
-                ranked = self._rerank(outcome, fused)
+                ranked = self._rerank(outcome, filters, fused)
 
         outcome.ranked = ranked
         outcome.sections, outcome.candidates_examined = top_sections(ranked)
@@ -747,13 +782,26 @@ class Retriever:
             ranking=[{"unit": item.unit.retrieval_unit_id, "score": item.score} for item in ranked],
         )
 
-    def _rerank(self, outcome: SearchOutcome, fused: list[Fused]) -> list[Scored]:
+    def _rerank(
+        self, outcome: SearchOutcome, filters: dict[str, Any], fused: list[Fused]
+    ) -> list[Scored]:
         """Every unit of the fused sections, in fusion order, up to the candidate limit."""
         limit = self.config.rerank.max_candidates
         candidates: list[tuple[Candidate, Fused]] = [
             (unit, section) for section in fused for unit in section.units
         ][:limit]
         documents = [unit.content for unit, _ in candidates]
+        if boundary := self.reranker.boundary:
+            decision = {
+                "operation": RERANK,
+                "provider": self.reranker.name,
+                "model": self.reranker.model,
+                "decision": "REFUSED",
+            }
+            outcome.trace.setdefault("egress", {"policy": POLICY})["rerank"] = decision
+            documents, kept, excluded = self._release(boundary, outcome.query, filters, candidates)
+            candidates = [candidates[i] for i in kept]
+            decision.update(decision="ALLOWED", released=len(documents), excluded=excluded)
         with self._timed(outcome.trace["latency_ms"], "rerank"):
             response = self.reranker.rerank(outcome.query, documents, top_n=len(documents))
         outcome.trace["billed_units"]["rerank"] = response.billed_units
@@ -770,3 +818,24 @@ class Retriever:
             detail = {**section.as_scored().detail, "rerank_score": item.score}
             ranked.append(Scored(unit, item.score, detail))
         return sorted(ranked, key=order_key)
+
+    def _release(
+        self,
+        boundary,
+        query: str,
+        filters: dict[str, Any],
+        candidates: list[tuple[Candidate, Fused]],
+    ):
+        """What of the candidates may leave: authorised for this analyst now, and verified
+        against the canonical corpus. The reranker sees nothing else and can add nothing."""
+        with self._reading() as conn:
+            authorized = {
+                row[0]
+                for row in conn.execute(
+                    f"WITH authorized AS MATERIALIZED ({AUTHORIZED_SQL}) "
+                    "SELECT retrieval_unit_id FROM authorized",
+                    filters,
+                )
+            }
+            review = boundary.review(read_persisted(conn, filters["index_id"]))
+        return boundary.release_rerank(query, [u for u, _ in candidates], review, authorized)

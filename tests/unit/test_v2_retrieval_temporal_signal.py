@@ -75,18 +75,27 @@ def test_a_date_that_describes_data_is_not_a_question_about_the_policy(query, da
 def test_the_signal_names_the_dates_and_versions_and_the_applied_context():
     signal = read("¿Qué regía el 1 de julio de 2026 según la versión 1.0?")
 
+    assert signal.status is TemporalResolution.TEMPORAL_CONTEXT_REQUIRED
+    assert signal.historical_reference and signal.applied == CURRENT
+    assert signal.mentioned_dates == signal.policy_dates == ("2026-07-01",)
+    assert signal.data_dates == signal.unclear_dates == signal.confirmed_dates == ()
+    assert signal.relative_periods == ()
+    assert signal.mentioned_versions == ("1.0",) and signal.cues == ("regia",)
+    # What is recorded says how many, never which words of the query.
     assert signal.record() == {
         "status": "TEMPORAL_CONTEXT_REQUIRED",
         "historical_reference": True,
         "context_required": True,
-        "mentioned_dates": ["2026-07-01"],
-        "policy_dates": ["2026-07-01"],
-        "data_dates": [],
-        "unclear_dates": [],
-        "confirmed_dates": [],
-        "relative_periods": [],
-        "mentioned_versions": ["1.0"],
-        "cues": ["regia"],
+        "counts": {
+            "mentioned_dates": 1,
+            "policy_dates": 1,
+            "data_dates": 0,
+            "unclear_dates": 0,
+            "confirmed_dates": 0,
+            "relative_periods": 0,
+            "mentioned_versions": 1,
+            "cues": 1,
+        },
         "dates_describe_data": False,
         "applied": CURRENT.record(),
     }

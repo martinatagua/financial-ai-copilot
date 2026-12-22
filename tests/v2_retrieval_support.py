@@ -6,7 +6,9 @@ adapters are exercised without network or credentials.
 
 import hashlib
 import json
+import threading
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import psycopg
@@ -15,6 +17,12 @@ from financial_ai_copilot.db_setup import apply_schema
 from financial_ai_copilot.ingestion import catalog as catalogue
 from financial_ai_copilot.ingestion import store as ingestion_store
 from financial_ai_copilot.retrieval import providers, store
+from financial_ai_copilot.retrieval.boundary import (
+    PersistedDocument,
+    PersistedUnit,
+    ProviderDataBoundary,
+    Released,
+)
 from financial_ai_copilot.retrieval.config import DIMENSION, RetrievalConfig, load_config
 from financial_ai_copilot.seed_demo import seed
 from v2_ingestion_support import copy_root, load
@@ -31,6 +39,120 @@ MARKERS_0003 = ("Quilla", "3,150,000", "90,000.00", "Almacén Demo Norte", "OBL-
 def config() -> RetrievalConfig:
     """The preselected configuration of the repository."""
     return load_config()
+
+
+class Aside:
+    """A call run in its own daemon thread. A regression that waits for a release that is never
+    given back then fails the test instead of hanging the suite."""
+
+    def __init__(self, call) -> None:
+        self.result = self.error = None
+        self._call = call
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def _run(self) -> None:
+        try:
+            self.result = self._call()
+        except Exception as exc:
+            self.error = exc
+
+    def wait(self, seconds: float = 10) -> bool:
+        """Whether it has finished. The limit is a safety bound, not a way to synchronise."""
+        self._thread.join(seconds)
+        return not self._thread.is_alive()
+
+    def outcome(self, seconds: float = 10):
+        assert self.wait(seconds), "a call waited instead of answering"
+        if self.error:
+            raise self.error
+        return self.result
+
+
+def bounded(call):
+    return Aside(call).outcome()
+
+
+def boundary(
+    settings: RetrievalConfig | None = None, *, authorized: bool = True, **options
+) -> ProviderDataBoundary:
+    return ProviderDataBoundary(settings or config(), egress_authorized=authorized, **options)
+
+
+def cohere_embeddings(client, settings: RetrievalConfig | None = None, **options):
+    settings = settings or config()
+    return providers.CohereEmbeddings(client, settings, boundary(settings, **options))
+
+
+def cohere_reranker(client, settings: RetrievalConfig | None = None, **options):
+    settings = settings or config()
+    return providers.CohereReranker(client, settings, boundary(settings, **options))
+
+
+def canonical_snapshot(gate: ProviderDataBoundary) -> list[PersistedDocument]:
+    """The canonical corpus as a faithful database would hold it, without a database."""
+    documents, unverifiable = gate.canonical()
+    assert not unverifiable
+    return [
+        PersistedDocument(
+            document_id=key[0],
+            document_version=key[1],
+            ingestion_status="INGESTED",
+            source_sha256=d.source_sha256,
+            content_sha256=d.content_sha256,
+            elements_sha256=d.content_sha256,
+            metadata=dict(d.metadata),
+            units=tuple(
+                PersistedUnit(
+                    retrieval_unit_id=unit_id,
+                    section_id=u.section_id,
+                    unit_kind=u.unit_kind,
+                    content=u.content,
+                    content_sha256=hashlib.sha256(u.content.encode()).hexdigest(),
+                    source_sha256=d.source_sha256,
+                    document_content_sha256=d.content_sha256,
+                    element_ids=u.element_ids,
+                )
+                for unit_id, u in d.units.items()
+            ),
+        )
+        for key, d in sorted(documents.items())
+    ]
+
+
+def candidates_of(documents: list[PersistedDocument]) -> list[SimpleNamespace]:
+    """The units as the reranker stage receives them."""
+    return [
+        SimpleNamespace(
+            document_id=d.document_id,
+            document_version=d.document_version,
+            retrieval_unit_id=u.retrieval_unit_id,
+            content=u.content,
+            content_sha256=u.content_sha256,
+            source_sha256=u.source_sha256,
+        )
+        for d in documents
+        for u in d.units
+    ]
+
+
+def released_documents(gate: ProviderDataBoundary, count: int = 2) -> Released:
+    snapshot = canonical_snapshot(gate)
+    hashes = [u.content_sha256 for d in snapshot for u in d.units][:count]
+    return gate.release_documents(gate.review(snapshot), hashes)
+
+
+def released_rerank(gate: ProviderDataBoundary, query: str, count: int = 2) -> Released:
+    snapshot = canonical_snapshot(gate)
+    candidates = candidates_of(snapshot)[:count]
+    released, _, excluded = gate.release_rerank(
+        query,
+        candidates,
+        gate.review(snapshot),
+        {c.retrieval_unit_id for c in candidates},
+    )
+    assert not excluded
+    return released
 
 
 def add_document(root: Path, name: str, data: bytes, **entry) -> None:
