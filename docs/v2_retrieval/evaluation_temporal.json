@@ -1,0 +1,11 @@
+{
+  "version": "1",
+  "declared_sets": ["dev"],
+  "cases": {
+    "V2-DEV-008": {
+      "mode": "AS_OF",
+      "as_of": "2026-07-01",
+      "reason": "La pregunta fija el 1 de julio de 2026: pide la regla que regía ese día. La evidencia congelada incluye además la sección S2 de la versión 2.0, publicada el 2026-10-12 y vigente desde el 2026-11-01, que no existía ni regía en esa fecha. Bajo AS_OF no puede recuperarse: el Recall máximo del caso es 2/3. El benchmark no se modifica."
+    }
+  }
+}

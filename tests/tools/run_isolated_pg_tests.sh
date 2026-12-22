@@ -6,6 +6,7 @@
 #   G135_PYTEST_ARGS="-q tests/integration" bash tests/tools/run_isolated_pg_tests.sh
 #
 # Isolation design (checked by the script before pytest and again after it):
+#   * the write-ahead log is capped, so that two runs of the suite fit in the tmpfs;
 #   * image postgres:17 from the local store (--pull never); data only in tmpfs; no volume and no
 #     bind mount; a loopback port chosen by Docker (never 55432); a unique container name;
 #     -c cluster_name=fac_isolated_test; a database and a user used only here.
@@ -13,8 +14,9 @@
 #     client through WSLENV during that single invocation only.
 #   * the container is removed by its ID in a trap (also on errors and signals). No other
 #     container, volume or image is ever touched: no prune, no volume removal, no compose down.
-#   * pytest runs with every POSTGRES_*, PG* libpq variable, DATABASE_URL and WSLENV removed, and
-#     with TEST_DATABASE_URL (the throwaway database) as its only database setting.
+#   * pytest runs with every POSTGRES_*, PG* libpq variable, DATABASE_URL, WSLENV and Cohere
+#     key removed, and with TEST_DATABASE_URL (the throwaway database) as its only database
+#     setting.
 #
 # Docker CLI: docker.exe by default (Docker Desktop on Windows, used from WSL); override with
 # DOCKER_BIN. This script never enables shell tracing: it would reveal the secret.
@@ -49,7 +51,7 @@ dk() { "${DOCKER}" "$@" | tr -d '\r'; }
 UNSET_ARGS=()
 while IFS= read -r variable; do
   UNSET_ARGS+=(-u "${variable}")
-done < <(compgen -e | grep -E '^(PG[A-Z_]*|POSTGRES_[A-Z_]*|DATABASE_URL|TEST_DATABASE_URL|WSLENV)$' || true)
+done < <(compgen -e | grep -E '^(PG[A-Z_]*|POSTGRES_[A-Z_]*|DATABASE_URL|TEST_DATABASE_URL|WSLENV|COHERE_[A-Z_]*|CO_API_KEY)$' || true)
 
 # --- baseline (names and IDs only) --------------------------------------------------------------
 snapshot_containers() { dk ps -a --no-trunc --format '{{.ID}} {{.Names}}' | sort; }
@@ -120,7 +122,7 @@ CID="$(POSTGRES_PASSWORD="${PASSWORD}" WSLENV="POSTGRES_PASSWORD" \
   -e POSTGRES_PASSWORD -e "POSTGRES_USER=${DB_USER}" -e "POSTGRES_DB=${DB_NAME}" \
   --tmpfs "${DATA_DIR}:rw,size=256m" --shm-size=128m \
   -p 127.0.0.1::5432 \
-  "${IMAGE}" -c "cluster_name=${CLUSTER_NAME}" | tr -d '\r')"
+  "${IMAGE}" -c "cluster_name=${CLUSTER_NAME}" -c max_wal_size=64MB -c min_wal_size=32MB | tr -d '\r')"
 [ -n "${CID}" ] && [[ "${CID}" =~ ^[0-9a-f]{64}$ ]] || fail "docker run did not return a container id"
 note "created ${NAME} (id ${CID:0:12})"
 

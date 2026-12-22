@@ -1,0 +1,33 @@
+{
+  "config_version": "1",
+  "chunking": {
+    "target_chars": 900,
+    "max_chars": 1600,
+    "overlap_chars": 150,
+    "table_max_chars": 6000
+  },
+  "lexical": {
+    "query_mode": "any_term",
+    "rank_function": "ts_rank",
+    "rank_normalization": 0,
+    "heading_weight": 1.0,
+    "body_weight": 0.4,
+    "exact_weight": 0.1
+  },
+  "embedding": {
+    "index_model": "embed-v5.0-pro",
+    "query_model": "embed-v5.0-fast",
+    "dimension": 1536,
+    "batch_size": 96
+  },
+  "rrf": {
+    "k": 60
+  },
+  "rerank": {
+    "model": "rerank-v5.0-pro",
+    "max_candidates": 50,
+    "max_tokens_per_doc": 4096
+  },
+  "max_candidates": 50,
+  "sections": 5
+}

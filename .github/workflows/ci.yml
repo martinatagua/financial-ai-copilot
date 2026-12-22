@@ -49,8 +49,14 @@ jobs:
         run: uv run --frozen ruff check .
 
       # TEST_DATABASE_URL is deliberately not set: the PostgreSQL modules are skipped.
+      # No Cohere key exists in this workflow: embeddings and reranking are simulated.
       - name: Tests without PostgreSQL
         run: uv run --frozen pytest -q -rs
+
+      - name: Frozen V2 benchmark (manifest, hashes and its own tests)
+        run: |
+          uv run --frozen python -B evals/v2/scripts/validate_benchmark.py
+          uv run --frozen pytest -q -p no:cacheprovider evals/v2/tests
 
   postgres-integration:
     name: PostgreSQL 17.12 integration (isolated runner)

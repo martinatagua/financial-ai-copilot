@@ -127,12 +127,13 @@ Python 3.12 · [uv](https://docs.astral.sh/uv/) · Pydantic · LangGraph · Docl
 src/financial_ai_copilot/   código del asistente (dominio, herramientas, grafo, evidencia)
 tests/
   unit/                     pruebas unitarias, incluidas test_postgres_adapters.py (dobles de conexión)
-  integration/              pruebas de grafo y 6 módulos de integración con PostgreSQL
+  integration/              pruebas de grafo y 7 módulos de integración con PostgreSQL
   pg_isolation.py           guarda: solo acepta una base aislada de pruebas
   pg_regulatory_support.py  utilidades de las pruebas regulatorias con PostgreSQL
   tools/run_isolated_pg_tests.sh   ejecuta la suite contra un contenedor PostgreSQL desechable
 docs/
   v2_ingestion/             ingesta documental V2.1: guía y catálogo de fuentes
+  v2_retrieval/             recuperación híbrida V2.2: guía y configuración
   regulatory_synthetic/     corpus normativo sintético (registros de fuentes y disposiciones)
   governance/               aptitud de uso sintética de las disposiciones
   adr/                      decisiones de arquitectura (ADR)
@@ -159,7 +160,7 @@ uv sync                    # crea el entorno con las dependencias fijadas en uv.
 ```bash
 uv run --no-sync python -m financial_ai_copilot.demo         # las dos herramientas
 uv run --no-sync python -m financial_ai_copilot.agent_demo   # el grafo con el modelo simulado
-uv run --no-sync pytest -q                                   # pruebas; los 6 módulos PostgreSQL de integración se omiten
+uv run --no-sync pytest -q                                   # pruebas; los 7 módulos PostgreSQL de integración se omiten
 uv run --no-sync ruff check .                                # lint
 uv run --no-sync ruff format --check .                       # formato, sin modificar archivos
 ```
@@ -178,9 +179,9 @@ uv run --no-sync --env-file .env python -m financial_ai_copilot.regulatory_demo
 
 `.env.example` es una **plantilla**: `POSTGRES_PASSWORD` está vacío a propósito. **No compartas ni versiones `.env`**. La imagen de PostgreSQL solo usa `POSTGRES_PASSWORD` al **inicializar** un volumen vacío. `db_setup`, `seed_demo` e `ingest_regulatory` son idempotentes y **escriben en la base**: ejecútalos solo contra tu base de demostración local.
 
-Las pruebas de integración con PostgreSQL exigen `TEST_DATABASE_URL` hacia una **base aislada y desechable** (nunca el `.env` de trabajo); una guarda (`tests/pg_isolation.py`) rechaza cualquier otro destino. Sin esa variable, los **seis módulos de integración con PostgreSQL se omiten** (`test_postgres_integration.py`, `test_postgres_regulatory_retrieval.py`, `test_postgres_regulatory_ingest.py`, `test_postgres_effective_date.py`, `test_postgres_v2_ingestion.py` y `test_postgres_v2_ingestion_states.py`). Las pruebas de `tests/unit/test_postgres_adapters.py` usan dobles de conexión y se ejecutan siempre.
+Las pruebas de integración con PostgreSQL exigen `TEST_DATABASE_URL` hacia una **base aislada y desechable** (nunca el `.env` de trabajo); una guarda (`tests/pg_isolation.py`) rechaza cualquier otro destino. Sin esa variable, los **siete módulos de integración con PostgreSQL se omiten** (`test_postgres_integration.py`, `test_postgres_regulatory_retrieval.py`, `test_postgres_regulatory_ingest.py`, `test_postgres_effective_date.py`, `test_postgres_v2_ingestion.py`, `test_postgres_v2_ingestion_states.py` y `test_postgres_v2_retrieval.py`). Las pruebas de `tests/unit/test_postgres_adapters.py` usan dobles de conexión y se ejecutan siempre.
 
-**Ingesta documental V2.1** (Docling y PostgreSQL): procesa los ocho documentos sintéticos del [benchmark V2](evals/v2/README.md) conservando la procedencia de cada elemento. Si detecta contenido que no pudo leer, el documento queda `NEEDS_REVIEW` o `BLOCKED`. `INGESTED` significa sin pérdidas conocidas, no contenido verificado ni integridad garantizada. No hay OCR, embeddings ni búsqueda todavía. Ver la [guía de ingesta](docs/v2_ingestion/README.md), que incluye cómo disponer de pgvector.
+**Ingesta documental V2.1** (Docling y PostgreSQL): procesa los ocho documentos sintéticos del [benchmark V2](evals/v2/README.md) conservando la procedencia de cada elemento. Si detecta contenido que no pudo leer, el documento queda `NEEDS_REVIEW` o `BLOCKED`. `INGESTED` significa sin pérdidas conocidas, no contenido verificado ni integridad garantizada. No hay OCR. Ver la [guía de ingesta](docs/v2_ingestion/README.md), que incluye cómo disponer de pgvector.
 
 ```bash
 uv run --no-sync python -m financial_ai_copilot.ingestion validate
@@ -188,6 +189,8 @@ uv run --no-sync python -m financial_ai_copilot.ingestion convert
 uv run --no-sync --env-file .env python -m financial_ai_copilot.ingestion ingest
 uv run --no-sync --env-file .env python -m financial_ai_copilot.ingestion verify
 ```
+
+**Recuperación híbrida V2.2** (FTS, Cohere Embed 5 con pgvector, RRF y rerank) sobre lo ingerido. Sin autorización de pago ni `COHERE_API_KEY` funciona la búsqueda léxica; el resto se prueba con proveedores simulados. Ver la [guía de recuperación](docs/v2_retrieval/README.md).
 
 **Suite completa contra PostgreSQL aislado** (requiere Docker y la imagen `postgres:17` ya disponible en local, porque el script no la descarga):
 
@@ -217,7 +220,7 @@ DOCKER_BIN=docker bash tests/tools/run_isolated_pg_tests.sh
 
 ## 12. Limitaciones conocidas
 
-**Lo que no existe:** LLM real, autenticación, API desplegada, trazas persistentes, memoria conversacional, ruta mixta (expediente + pregunta normativa), recuperación vectorial o híbrida, embeddings, OCR, migraciones de las tablas de V1 (la ingesta V2.1 tiene las suyas) y pool de conexiones.
+**Lo que no existe:** LLM real, autenticación, API desplegada, trazas persistentes, memoria conversacional, ruta mixta (expediente + pregunta normativa), OCR, recuperación vectorial o híbrida en el asistente V1 (la [V2.2](docs/v2_retrieval/README.md) es independiente y sus resultados con Cohere están pendientes), migraciones de las tablas de V1 (la ingesta V2.1 tiene las suyas) y pool de conexiones.
 
 **Corpus sintético:** ninguna disposición, fecha, umbral o estado del corpus es una norma real. Los resultados de la ruta normativa demuestran los **controles** (elegibilidad, aptitud, citas, abstención), no el contenido de ninguna regulación. Una respuesta del asistente no puede leerse como asesoría legal ni como validación regulatoria.
 

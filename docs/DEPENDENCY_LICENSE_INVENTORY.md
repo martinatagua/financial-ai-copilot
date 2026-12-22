@@ -13,13 +13,13 @@ Reconciliado contra el `uv.lock` actual (versión de formato 1, revisión 3):
 
 | Concepto | Cantidad |
 |---|---|
-| Entradas de paquetes en `uv.lock` | **109** |
+| Entradas de paquetes en `uv.lock` | **112** |
 | Paquete del propio proyecto (`financial-ai-copilot`, editable) | 1 |
-| **Dependencias de terceros** (desde `https://pypi.org/simple`, salvo las ruedas CPU de `torch` y `torchvision`, desde `https://download.pytorch.org/whl/cpu`) | **106** |
-| Directas (`langgraph`, `psycopg` y su extra `binary`, `pydantic`, `docling-slim`, `torch`, `torchvision`, `opencv-python-headless`; en desarrollo, `pytest`, `pyyaml` y `ruff`) | 11 |
-| Transitivas | 95 |
+| **Dependencias de terceros** (desde `https://pypi.org/simple`, salvo las ruedas CPU de `torch` y `torchvision`, desde `https://download.pytorch.org/whl/cpu`) | **109** |
+| Directas (`cohere`, `langgraph`, `psycopg` y su extra `binary`, `pydantic`, `pyyaml`, `docling-slim`, `torch`, `torchvision`, `opencv-python-headless`; en desarrollo, `pytest`, `pyyaml` y `ruff`) | 12 |
+| Transitivas | 97 |
 
-48 de ellas figuran en el [inventario por dependencia](#inventario-por-dependencia) y las 58 añadidas por la ingesta documental en [su propia sección](#dependencias-añadidas-por-la-ingesta-documental-v21), con la misma versión que `uv.lock`. Las secciones «Cómo se verificó» y siguientes se refieren a las primeras 48 salvo que digan otra cosa.
+48 de ellas figuran en el [inventario por dependencia](#inventario-por-dependencia) y las 58 añadidas por la ingesta documental en [su propia sección](#dependencias-añadidas-por-la-ingesta-documental-v21), con la misma versión que `uv.lock`. Las 3 añadidas por la recuperación V2.2 están en [su sección](#dependencias-añadidas-por-la-recuperación-v22). Las secciones «Cómo se verificó» y siguientes se refieren a las primeras 48 salvo que digan otra cosa.
 
 ## Cómo se verificó
 
@@ -36,13 +36,13 @@ Para cada paquete y **la versión exacta fijada**:
 | Estado | Significado |
 |---|---|
 | `VERIFIED_OFFICIAL` | Hashes del lockfile presentes en el release de PyPI de esa versión, licencia declarada por PyPI y texto de licencia del repositorio oficial en el tag de esa versión, coherentes entre sí. |
-| `VERIFIED_IN_DISTRIBUTION` | Solo texto de licencia de la distribución local, sin verificación oficial independiente. Ninguna dependencia queda hoy en este estado. |
+| `VERIFIED_IN_DISTRIBUTION` | Solo texto de licencia de la distribución local, sin verificación oficial independiente. Solo las tres añadidas por la recuperación V2.2. |
 | `NOT_VERIFIED` | Información insuficiente o artefacto no contrastable. |
 | `MANUAL_REVIEW` | Obligación o componente que requiere revisión adicional. |
 
 ## Resumen
 
-- `VERIFIED_OFFICIAL`: 46 · `MANUAL_REVIEW`: 1 · `NOT_VERIFIED`: 59 (total 106; 58 de estas últimas son las de la ingesta documental).
+- `VERIFIED_OFFICIAL`: 46 · `VERIFIED_IN_DISTRIBUTION`: 3 · `MANUAL_REVIEW`: 1 · `NOT_VERIFIED`: 59 (total 109; 58 de estas últimas son las de la ingesta documental).
 - No se encontró ninguna licencia GPL ni AGPL en las licencias declaradas por los paquetes. Algunas ruedas nuevas **incluyen** bibliotecas nativas GPL con excepción de ejecución o LGPL (ver más abajo).
 - Copyleft limitado, relevante solo si algún día se redistribuyen o modifican esos paquetes: `psycopg` y `psycopg-binary` (LGPL-3.0-only), `certifi` (MPL-2.0), `tqdm` (`MPL-2.0 AND MIT`) y `meteorjson` (`MPL-2.0 AND (Apache-2.0 OR MIT)`).
 - Pendiente: `httpx2-jsfetch` (`NOT_VERIFIED`) y las bibliotecas nativas de `psycopg-binary` (`MANUAL_REVIEW`).
@@ -205,3 +205,13 @@ No forman parte del repositorio. Docling los descarga a la caché de Hugging Fac
 |---|---|---|
 | `docling-project/docling-layout-heron` | `8f39ad3c0b4c58e9c2d2c84a38465abf757272d8` | `apache-2.0` |
 | `docling-project/docling-models` (TableFormer) | `fc0f2d45e2218ea24bce5045f58a389aed16dc23` | `cdla-permissive-2.0` |
+
+## Dependencias añadidas por la recuperación (V2.2)
+
+**Fecha:** 2026-12-22. Leídas de la distribución instalada desde `uv.lock`; **no** contrastadas con PyPI ni con el repositorio oficial. `pyyaml`, ya inventariada, pasa además a ser dependencia de ejecución.
+
+| Paquete | Versión | Relación | Licencia declarada | Texto en la distribución | Estado |
+|---|---|---|---|---|---|
+| `cohere` | 7.4.0 | directa | MIT | `LICENSE` | `VERIFIED_IN_DISTRIBUTION` |
+| `fastavro` | 1.14.0 | transitiva (`cohere`) | MIT | `LICENSE`, `NOTICE.txt` | `VERIFIED_IN_DISTRIBUTION` |
+| `types-requests` | 2.33.0.20261030 | transitiva (`cohere`) | Apache-2.0 | `LICENSE` | `VERIFIED_IN_DISTRIBUTION` |
