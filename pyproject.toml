@@ -32,5 +32,6 @@ select = ["E", "F", "I", "B", "UP", "SIM", "N", "RUF"]
 [dependency-groups]
 dev = [
     "pytest>=9.2.0",
+    "pyyaml>=6.0.5",
     "ruff>=0.17.8",
 ]

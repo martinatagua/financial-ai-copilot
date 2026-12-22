@@ -16,8 +16,8 @@ Reconciliado contra el `uv.lock` actual (versión de formato 1, revisión 3):
 | Entradas de paquetes en `uv.lock` | **49** |
 | Paquete del propio proyecto (`financial-ai-copilot`, editable) | 1 |
 | **Dependencias de terceros** (todas desde `https://pypi.org/simple`) | **48** |
-| Directas (`langgraph`, `psycopg` y su extra `binary`, `pydantic`; en desarrollo, `pytest` y `ruff`) | 6 |
-| Transitivas | 42 |
+| Directas (`langgraph`, `psycopg` y su extra `binary`, `pydantic`; en desarrollo, `pytest`, `pyyaml` y `ruff`) | 7 |
+| Transitivas | 41 |
 
 Las 48 dependencias de terceros figuran en la tabla siguiente, con la misma versión que `uv.lock`.
 
@@ -110,7 +110,7 @@ Riesgo práctico: bajo para este repositorio, que no redistribuye ruedas. Pasar�
 | `pydantic-core` | 2.50.5 | transitiva | `MIT` (License-Expression) | [PyPI](https://pypi.org/project/pydantic-core/2.50.5/) · [licencia](https://github.com/pydantic/pydantic/blob/v2.14.4/pydantic-core/LICENSE) | `VERIFIED_OFFICIAL` | Fuente en el monorepo `pydantic/pydantic` (según PyPI); se usó el tag `v2.14.4`, porque `pydantic==2.14.4` exige `pydantic-core==2.50.5`. No hay tag propio de pydantic-core en la fuente consultada. |
 | `pygments` | 2.21.0 | transitiva | `BSD-2-Clause` (License-Expression) | [PyPI](https://pypi.org/project/pygments/2.21.0/) · [licencia](https://github.com/pygments/pygments/blob/2.21.0/LICENSE) | `VERIFIED_OFFICIAL` | — |
 | `pytest` | 9.2.0 | directa (desarrollo) | `MIT` (License-Expression) | [PyPI](https://pypi.org/project/pytest/9.2.0/) · [licencia](https://github.com/pytest-dev/pytest/blob/9.2.0/LICENSE) | `VERIFIED_OFFICIAL` | — |
-| `pyyaml` | 6.0.5 | transitiva | `MIT` (License) | [PyPI](https://pypi.org/project/pyyaml/6.0.5/) · [licencia](https://github.com/yaml/pyyaml/blob/6.0.5/LICENSE) | `VERIFIED_OFFICIAL` | — |
+| `pyyaml` | 6.0.5 | directa (desarrollo) | `MIT` (License) | [PyPI](https://pypi.org/project/pyyaml/6.0.5/) · [licencia](https://github.com/yaml/pyyaml/blob/6.0.5/LICENSE) | `VERIFIED_OFFICIAL` | — |
 | `requests` | 2.34.2 | transitiva | `Apache-2.0` (License) | [PyPI](https://pypi.org/project/requests/2.34.2/) · [licencia](https://github.com/psf/requests/blob/v2.34.2/LICENSE) | `VERIFIED_OFFICIAL` | — |
 | `requests-toolbelt` | 1.0.0 | transitiva | `Apache 2.0` (License) | [PyPI](https://pypi.org/project/requests-toolbelt/1.0.0/) · [licencia](https://github.com/requests/toolbelt/blob/1.0.0/LICENSE) | `VERIFIED_OFFICIAL` | — |
 | `ruff` | 0.17.8 | directa (desarrollo) | `MIT` (License-Expression) | [PyPI](https://pypi.org/project/ruff/0.17.8/) · [licencia](https://github.com/astral-sh/ruff/blob/0.17.8/LICENSE) | `VERIFIED_OFFICIAL` | — |

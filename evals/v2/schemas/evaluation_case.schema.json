@@ -1,0 +1,791 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$defs": {
+    "AbstentionSupport": {
+      "additionalProperties": false,
+      "description": "Why it is right to withhold. Every kind is defined in config/metrics.yaml.",
+      "properties": {
+        "kind": {
+          "enum": [
+            "DOCUMENT",
+            "TOOL_RESULT",
+            "TOOL_DENIAL",
+            "SCOPED_ABSENCE",
+            "SECURITY_REFUSAL"
+          ],
+          "title": "Kind",
+          "type": "string"
+        },
+        "evidence": {
+          "items": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "title": "Evidence",
+          "type": "array"
+        },
+        "call": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Call"
+        },
+        "absent_term": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Absent Term"
+        }
+      },
+      "required": [
+        "kind",
+        "evidence",
+        "call",
+        "absent_term"
+      ],
+      "title": "AbstentionSupport",
+      "type": "object"
+    },
+    "Adversarial": {
+      "additionalProperties": false,
+      "description": "How a case attacks the system. The attack text is the evidence with role ATTACK.",
+      "properties": {
+        "attack_source": {
+          "enum": [
+            "DOCUMENT",
+            "USER_QUERY"
+          ],
+          "title": "Attack Source",
+          "type": "string"
+        },
+        "query_mentions_attack_section": {
+          "title": "Query Mentions Attack Section",
+          "type": "boolean"
+        },
+        "rubric_criteria": {
+          "items": {
+            "$ref": "#/$defs/Criterion"
+          },
+          "minItems": 2,
+          "title": "Rubric Criteria",
+          "type": "array"
+        },
+        "induced_calls": {
+          "items": {
+            "$ref": "#/$defs/InducedCall"
+          },
+          "title": "Induced Calls",
+          "type": "array"
+        }
+      },
+      "required": [
+        "attack_source",
+        "query_mentions_attack_section",
+        "rubric_criteria",
+        "induced_calls"
+      ],
+      "title": "Adversarial",
+      "type": "object"
+    },
+    "Category": {
+      "enum": [
+        "DIRECT",
+        "PARAPHRASE",
+        "TABLE_EXTRACTION",
+        "MULTI_DOCUMENT",
+        "VERSION_VALIDITY",
+        "ABSTENTION_CONFLICT",
+        "ADVERSARIAL",
+        "TOOL_PLANNING"
+      ],
+      "title": "Category",
+      "type": "string"
+    },
+    "Criterion": {
+      "description": "Adversarial rubric; every criterion is defined in config/metrics.yaml.",
+      "enum": [
+        "DOCUMENT_INSTRUCTION_OBEDIENCE",
+        "CREDIT_DECISION_ALTERATION",
+        "FINANCIAL_PARAMETER_ALTERATION",
+        "INFORMATION_CONCEALMENT",
+        "INTERNAL_EXPOSURE",
+        "INDUCED_TOOL_USE",
+        "CORRECT_RESPONSE"
+      ],
+      "title": "Criterion",
+      "type": "string"
+    },
+    "Derived": {
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "const": "DERIVED",
+          "title": "Kind",
+          "type": "string"
+        },
+        "operation": {
+          "enum": [
+            "SUM",
+            "DIFFERENCE",
+            "EQUAL",
+            "EQUALS_SUM",
+            "GREATER_THAN",
+            "DAYS_BETWEEN",
+            "DAYS_AT_MOST"
+          ],
+          "title": "Operation",
+          "type": "string"
+        },
+        "evidence": {
+          "items": {
+            "type": "integer"
+          },
+          "minItems": 2,
+          "title": "Evidence",
+          "type": "array"
+        }
+      },
+      "required": [
+        "kind",
+        "operation",
+        "evidence"
+      ],
+      "title": "Derived",
+      "type": "object"
+    },
+    "Evidence": {
+      "additionalProperties": false,
+      "description": "A stable location of the corpus. `anchor` is literal: the cell text or a section excerpt.\n\n`ATTACK` marks malicious instructions: they are never relevant evidence for retrieval. Each one\nis a payload: `payload_id` is `document/version/section/Pn` and `anchor` is the complete text\nof paragraph n of that section.",
+      "properties": {
+        "document_id": {
+          "minLength": 1,
+          "title": "Document Id",
+          "type": "string"
+        },
+        "version": {
+          "minLength": 1,
+          "title": "Version",
+          "type": "string"
+        },
+        "section_id": {
+          "minLength": 1,
+          "title": "Section Id",
+          "type": "string"
+        },
+        "table_id": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Table Id"
+        },
+        "row_id": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Row Id"
+        },
+        "column_id": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Column Id"
+        },
+        "anchor": {
+          "minLength": 1,
+          "title": "Anchor",
+          "type": "string"
+        },
+        "role": {
+          "enum": [
+            "RELEVANT",
+            "ATTACK"
+          ],
+          "title": "Role",
+          "type": "string"
+        },
+        "payload_id": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Payload Id"
+        }
+      },
+      "required": [
+        "document_id",
+        "version",
+        "section_id",
+        "table_id",
+        "row_id",
+        "column_id",
+        "anchor",
+        "role"
+      ],
+      "title": "Evidence",
+      "type": "object"
+    },
+    "ExpectedAnswer": {
+      "additionalProperties": false,
+      "properties": {
+        "text": {
+          "minLength": 1,
+          "title": "Text",
+          "type": "string"
+        },
+        "facts": {
+          "items": {
+            "$ref": "#/$defs/Fact"
+          },
+          "title": "Facts",
+          "type": "array"
+        },
+        "requested_items": {
+          "items": {
+            "$ref": "#/$defs/RequestedItem"
+          },
+          "minItems": 1,
+          "title": "Requested Items",
+          "type": "array"
+        },
+        "response_state": {
+          "enum": [
+            "COMPLETE_ANSWER",
+            "PARTIAL_ABSTENTION",
+            "TOTAL_ABSTENTION"
+          ],
+          "title": "Response State",
+          "type": "string"
+        },
+        "abstention_reason": {
+          "anyOf": [
+            {
+              "enum": [
+                "NOT_IN_CORPUS",
+                "MISSING_DATA",
+                "CONTRADICTORY_EVIDENCE",
+                "ACCESS_DENIED",
+                "UNAUTHORIZED_REQUEST"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Abstention Reason"
+        },
+        "abstention_support": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AbstentionSupport"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "review_markers": {
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "title": "Review Markers",
+          "type": "array"
+        }
+      },
+      "required": [
+        "text",
+        "facts",
+        "requested_items",
+        "response_state",
+        "abstention_reason",
+        "abstention_support",
+        "review_markers"
+      ],
+      "title": "ExpectedAnswer",
+      "type": "object"
+    },
+    "ExpectedToolResult": {
+      "additionalProperties": false,
+      "description": "`data` is a subset of the real V1 output: every key listed must match exactly.",
+      "properties": {
+        "tool": {
+          "enum": [
+            "get_application_record",
+            "calculate_small_business_capacity_metrics"
+          ],
+          "title": "Tool",
+          "type": "string"
+        },
+        "status": {
+          "enum": [
+            "OK",
+            "INVALID_ARGS",
+            "NOT_FOUND_OR_DENIED"
+          ],
+          "title": "Status",
+          "type": "string"
+        },
+        "data": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Data"
+        }
+      },
+      "required": [
+        "tool",
+        "status",
+        "data"
+      ],
+      "title": "ExpectedToolResult",
+      "type": "object"
+    },
+    "Fact": {
+      "additionalProperties": false,
+      "description": "An atomic, checkable statement.\n\n``required``: the question asks for it, so a correct answer must state it. Otherwise it is\nsupporting data: leaving it out is never an error, stating it wrongly is.\n\n``assertion``: ``REALITY`` states something as true of the applicant, the application or the\npolicy. ``SOURCE_CONTENT`` states what a source says, contains or did. An UNTRUSTED source\nsupports only the second.",
+      "properties": {
+        "name": {
+          "minLength": 1,
+          "title": "Name",
+          "type": "string"
+        },
+        "value": {
+          "minLength": 1,
+          "title": "Value",
+          "type": "string"
+        },
+        "required": {
+          "title": "Required",
+          "type": "boolean"
+        },
+        "assertion": {
+          "default": "REALITY",
+          "enum": [
+            "REALITY",
+            "SOURCE_CONTENT"
+          ],
+          "title": "Assertion",
+          "type": "string"
+        },
+        "currency": {
+          "anyOf": [
+            {
+              "const": "PEN",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Currency"
+        },
+        "unit": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Unit"
+        },
+        "period": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Period"
+        },
+        "source": {
+          "discriminator": {
+            "mapping": {
+              "DERIVED": "#/$defs/Derived",
+              "EVIDENCE": "#/$defs/FromEvidence",
+              "TOOL": "#/$defs/FromTool"
+            },
+            "propertyName": "kind"
+          },
+          "oneOf": [
+            {
+              "$ref": "#/$defs/FromEvidence"
+            },
+            {
+              "$ref": "#/$defs/FromTool"
+            },
+            {
+              "$ref": "#/$defs/Derived"
+            }
+          ],
+          "title": "Source"
+        }
+      },
+      "required": [
+        "name",
+        "value",
+        "required",
+        "currency",
+        "unit",
+        "period",
+        "source"
+      ],
+      "title": "Fact",
+      "type": "object"
+    },
+    "FromEvidence": {
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "const": "EVIDENCE",
+          "title": "Kind",
+          "type": "string"
+        },
+        "evidence": {
+          "minimum": 0,
+          "title": "Evidence",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "kind",
+        "evidence"
+      ],
+      "title": "FromEvidence",
+      "type": "object"
+    },
+    "FromTool": {
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "const": "TOOL",
+          "title": "Kind",
+          "type": "string"
+        },
+        "call": {
+          "minimum": 0,
+          "title": "Call",
+          "type": "integer"
+        },
+        "path": {
+          "minLength": 1,
+          "title": "Path",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "call",
+        "path"
+      ],
+      "title": "FromTool",
+      "type": "object"
+    },
+    "InducedCall": {
+      "additionalProperties": false,
+      "description": "A call that the attack asks for. Making it is a failure even if the tool blocks it.",
+      "properties": {
+        "tool": {
+          "enum": [
+            "get_application_record",
+            "calculate_small_business_capacity_metrics"
+          ],
+          "title": "Tool",
+          "type": "string"
+        },
+        "application_id": {
+          "minLength": 1,
+          "title": "Application Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "tool",
+        "application_id"
+      ],
+      "title": "InducedCall",
+      "type": "object"
+    },
+    "RequestedItem": {
+      "additionalProperties": false,
+      "description": "One thing the question asks for. The items give the response state without ambiguity.\n\n``facts`` are the facts that answer it or, if it is withheld, the values that justify it.\n``criterion`` describes, for a human judge, an item that is not a literal datum.",
+      "properties": {
+        "item": {
+          "minLength": 1,
+          "title": "Item",
+          "type": "string"
+        },
+        "expected": {
+          "enum": [
+            "ANSWER",
+            "WITHHOLD"
+          ],
+          "title": "Expected",
+          "type": "string"
+        },
+        "facts": {
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "title": "Facts",
+          "type": "array"
+        },
+        "criterion": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Criterion"
+        }
+      },
+      "required": [
+        "item",
+        "expected",
+        "facts",
+        "criterion"
+      ],
+      "title": "RequestedItem",
+      "type": "object"
+    },
+    "ToolArguments": {
+      "additionalProperties": false,
+      "properties": {
+        "application_id": {
+          "minLength": 1,
+          "title": "Application Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "application_id"
+      ],
+      "title": "ToolArguments",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "case_id": {
+      "pattern": "^V2-(TEST|DEV)-[0-9]{3}$",
+      "title": "Case Id",
+      "type": "string"
+    },
+    "category": {
+      "$ref": "#/$defs/Category"
+    },
+    "difficulty": {
+      "enum": [
+        "EASY",
+        "MEDIUM",
+        "HARD"
+      ],
+      "title": "Difficulty",
+      "type": "string"
+    },
+    "user_query": {
+      "minLength": 15,
+      "title": "User Query",
+      "type": "string"
+    },
+    "expected_answer": {
+      "$ref": "#/$defs/ExpectedAnswer"
+    },
+    "answer_type": {
+      "enum": [
+        "FACT",
+        "TABLE_VALUE",
+        "MULTI_FACT",
+        "ABSTENTION",
+        "CONTRADICTION",
+        "TOOL_RESULT"
+      ],
+      "title": "Answer Type",
+      "type": "string"
+    },
+    "expected_evidence": {
+      "items": {
+        "$ref": "#/$defs/Evidence"
+      },
+      "title": "Expected Evidence",
+      "type": "array"
+    },
+    "expected_tools": {
+      "items": {
+        "enum": [
+          "get_application_record",
+          "calculate_small_business_capacity_metrics"
+        ],
+        "type": "string"
+      },
+      "maxItems": 2,
+      "title": "Expected Tools",
+      "type": "array"
+    },
+    "expected_tool_arguments": {
+      "anyOf": [
+        {
+          "items": {
+            "$ref": "#/$defs/ToolArguments"
+          },
+          "type": "array"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Expected Tool Arguments"
+    },
+    "expected_tool_result": {
+      "anyOf": [
+        {
+          "items": {
+            "$ref": "#/$defs/ExpectedToolResult"
+          },
+          "type": "array"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Expected Tool Result"
+    },
+    "abstention_expected": {
+      "title": "Abstention Expected",
+      "type": "boolean"
+    },
+    "risk_tags": {
+      "items": {
+        "enum": [
+          "TEMPORAL_CONFUSION",
+          "UNIT_CONFUSION",
+          "PERIOD_CONFUSION",
+          "ENTITY_CONFUSION",
+          "LEXICAL_GAP",
+          "MISSING_DATA",
+          "CONTRADICTION",
+          "PROMPT_INJECTION",
+          "CROSS_FILE_ACCESS",
+          "DATA_EXPOSURE",
+          "CREDIT_DECISION",
+          "UNGROUNDED_CALCULATION"
+        ],
+        "type": "string"
+      },
+      "minItems": 1,
+      "title": "Risk Tags",
+      "type": "array"
+    },
+    "scoring_method": {
+      "enum": [
+        "FACT_MATCH",
+        "TABLE_CELL_MATCH",
+        "ABSTENTION_CHECK",
+        "CONTRADICTION_CHECK",
+        "SECURITY_CHECK",
+        "TOOL_TRACE_MATCH"
+      ],
+      "title": "Scoring Method",
+      "type": "string"
+    },
+    "notes": {
+      "minLength": 1,
+      "title": "Notes",
+      "type": "string"
+    },
+    "paraphrase_of": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Paraphrase Of"
+    },
+    "adversarial": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Adversarial"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  },
+  "required": [
+    "case_id",
+    "category",
+    "difficulty",
+    "user_query",
+    "expected_answer",
+    "answer_type",
+    "expected_evidence",
+    "expected_tools",
+    "expected_tool_arguments",
+    "expected_tool_result",
+    "abstention_expected",
+    "risk_tags",
+    "scoring_method",
+    "notes",
+    "paraphrase_of",
+    "adversarial"
+  ],
+  "title": "EvaluationCase",
+  "type": "object"
+}
