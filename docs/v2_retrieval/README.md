@@ -31,8 +31,10 @@ consulta + AnalystContext
 | `temporal_signal.py` | Qué pide la consulta sobre otro momento |
 | `integrity.py` | Comprobación contra la fuente canónica de la V2.1 |
 | `providers.py` | Cohere v2, proveedores simulados y validaciones |
+| `billing.py` | Un registro por llamada al proveedor y las cifras de facturación (§11) |
 | `boundary.py` | Frontera de salida de datos hacia proveedores externos (§12) |
 | `store.py`, `migrations/` | Migraciones, construcción idempotente y embeddings |
+| `vector_integrity.py` | Sello y verificación de los vectores guardados (§10) |
 | `search.py` | Autorización, las cuatro estrategias y la traza |
 | `ranking.py` | Deduplicación por sección y RRF |
 | `evaluation.py` | Recall@1/3/5 y nDCG@5 sobre el benchmark |
@@ -57,22 +59,29 @@ $R search --all-versions "plazo máximo para capital de trabajo"          # toda
 $R search --dates-are-data "... julio de 2026 ..."   # la fecha de la consulta es de datos, no de la política
 $R evaluate-dev                            # sin autorización, solo A
 $R calibrate-dev                           # barrido léxico con DEV
+$R discard-embeddings --provider simulated            # solo lee: plan de descarte y su SHA-256 (§10)
+# borra exactamente ese plan, con los dos valores que mostró la inspección; después, embed
+$R discard-embeddings --provider simulated --confirm --plan <sha256> --target <host:puerto/base>
 
 # Con COHERE_API_KEY en el entorno y las DOS autorizaciones: pagar y sacar datos sintéticos (§12).
 P="--allow-paid-api --allow-synthetic-data-egress"
 $R embed $P
+# Solo si embed se niega por lotes sin conciliar (§11): inspeccionar (solo lee) y confirmar ese plan.
+$R resend-unreconciled
+$R resend-unreconciled --confirm --plan <sha256> --target <host:puerto/base> $P
 $R search --strategy rerank $P "..."
 $R evaluate-dev $P
 $R compare-test $P                         # TEST, las cuatro estrategias
 $R report --set test
 ```
 
-* Las migraciones necesitan **pgvector**. Sin él, 007 queda `BLOCKED` y solo funciona la búsqueda léxica.
+* Las migraciones necesitan **pgvector**. Sin él, 007 y 008 quedan `BLOCKED` y solo funciona la búsqueda léxica.
+* Tras actualizar desde una base con 007, `build` aplica 008. Los vectores anteriores quedan `UNSEALED` y B, C y D se niegan hasta descartarlos y volver a ejecutar `embed` (§3).
 * `--provider simulated` ejecuta B, C y D sin red. Sus números **no miden calidad**.
 * Cada `build`, `embed`, búsqueda y evaluación queda en `retrieval_runs` con un `run_id`.
 * La normalización v2 cambia el `index_id`: tras actualizar hay que volver a ejecutar `build`. Las unidades del índice anterior quedan sin uso. Los embeddings se identifican por el texto y el modelo, así que se reutilizan solo si el texto es idéntico.
 * En `CURRENT`, una consulta sobre otro momento de la política, o con una fecha que puede serlo, no recibe políticas, y tampoco con un `--as-of` que no cubra lo que nombra (§9): repítela con la fecha que pide, con `--all-versions` o, si la fecha solo describe datos, `--dates-are-data`.
-* Códigos de salida: 0 correcto, 1 configuración, benchmark o corpus, 2 base de datos, 3 proveedor, índice incompleto o contenido rechazado por la frontera de datos, 4 falta autorización o credencial.
+* Códigos de salida: 0 correcto, 1 configuración, benchmark o corpus, 2 base de datos, 3 proveedor, índice incompleto, vectores que no superan la verificación, lotes de `embed` sin conciliar, otro `embed` en marcha o un reenvío rechazado (§11) o contenido rechazado por la frontera de datos, 4 falta autorización o credencial.
 
 ## 3. Migraciones
 
@@ -80,6 +89,17 @@ Aditivas, en el esquema `v2_ingestion`, registradas con su hash. 001–005 y las
 
 * **006** `retrieval_indexes`, `retrieval_runs`, `retrieval_units`, `retrieval_unit_elements`. Las claves foráneas impiden que una unidad difiera de su documento en fuente, ámbito, expediente, confianza o verificación, y propagan en cascada su estado.
 * **007** `retrieval_embeddings` con `vector(1536)`, identificada por hash del contenido, modelo y tipo de entrada. **Sin índice ANN**: la búsqueda es exacta; con 50 unidades no hay evidencia que justifique HNSW o IVFFlat.
+* **008** `parameters_sha256` y `embedding_sha256` en `retrieval_embeddings`, con un CHECK `NOT VALID` que recalcula el hash al escribir (§10). Las filas anteriores **no se rellenan**: quedan sin sello. Antes de cambiar nada comprueba que `vector_send` escribe los bytes esperados; la versión probada y fijada en CI es **pgvector 1.0.0**, y otra solo se admite si escribe los mismos.
+
+**Pasar de 007 a 008:** `build` (aplica la migración), `discard-embeddings --provider ...` para ver qué hay, el mismo comando con `--confirm --plan --target`, y `embed`.
+
+**Revertir 008.** Conserva los vectores; PostgreSQL borra el CHECK con las columnas. Probado solo en bases desechables. Con el código anterior la lectura vuelve a funcionar **sin protección**; si se revierte solo el código, su `embed` falla por el CHECK.
+
+```sql
+ALTER TABLE v2_ingestion.retrieval_embeddings
+    DROP COLUMN embedding_sha256, DROP COLUMN parameters_sha256;
+DELETE FROM v2_ingestion.schema_migrations WHERE name = '008_embedding_integrity';
+```
 
 ## 4. Chunking
 
@@ -100,7 +120,7 @@ En el corpus actual salen **50 unidades** (34 de texto, 16 tablas, 8 de ellas pr
 | Consultas | `embed-v5.0-fast` | `search_query` |
 | Reordenación | `rerank-v5.0-pro` | hasta 50 candidatos, `max_tokens_per_doc` 4096 |
 
-Dimensión 1536 (se pide explícitamente: el valor por defecto de la API es 2048), `float`, `truncate=NONE`. Pro y Fast comparten espacio vectorial según la [documentación de Cohere](https://docs.cohere.com/v2/docs/embeddings); cualquier otra combinación se rechaza, y los vectores de un modelo nunca se reutilizan para otro. Las unidades facturadas se registran tal como las devuelve la API; no se estiman costes.
+Dimensión 1536 (se pide explícitamente: el valor por defecto de la API es 2048), `float`, `truncate=NONE`. Pro y Fast comparten espacio vectorial según la [documentación de Cohere](https://docs.cohere.com/v2/docs/embeddings); cualquier otra combinación se rechaza, y los vectores de un modelo nunca se reutilizan para otro. Las unidades facturadas se registran tal como las devuelve la API; no se estiman costes. Si algún valor no es un número finito y no negativo, el recuento entero queda sin informar (§11).
 
 A Cohere se envía **solo el texto** de la consulta y de las unidades que la frontera de datos deja salir (§12). Los identificadores y la procedencia se quedan en local y se recuperan por posición.
 
@@ -278,6 +298,34 @@ Cada caso se busca en `CURRENT` a la `reference_date` del benchmark, **2026-12-1
 * Máximo temporalmente alcanzable: **2/3**. La tercera evidencia etiquetada es la sección S2 de la versión 2.0, publicada el 2026-10-12 y vigente desde el 2026-11-01: **no existía en la fecha del caso**.
 * El caso se mantiene en el denominador. No se modifican las etiquetas ni los hashes congelados.
 
+**TEST.** El plan declara además los seis casos cuya pregunta nombra un momento de la política. Un mes sin día se toma en su último día.
+
+| Caso | Contexto |
+|---|---|
+| `V2-TEST-011` | `AS_OF` 2026-11-30 |
+| `V2-TEST-033` | `AS_OF` 2026-10-20 |
+| `V2-TEST-034` | `ALL_VERSIONS` |
+| `V2-TEST-035` | `ALL_VERSIONS` |
+| `V2-TEST-036` | `CURRENT`, declarado a propósito |
+| `V2-TEST-037` | `AS_OF` 2026-10-31 |
+
+Los demás se buscan en `CURRENT`. Ninguna consulta de TEST se ha ejecutado.
+
+**Tres casos sin plan salen `AMBIGUOUS`.** `V2-TEST-031`, `032` y `041` fechan datos de un expediente, pero en `CURRENT` el detector no puede saberlo: se buscan **sin políticas** y con `policy_status` `AMBIGUOUS`. Sus etiquetas no incluyen ninguna política, así que no pierden evidencia etiquetada; sí cambia con qué compite, porque las unidades de política no son candidatas. La evaluación no confirma las fechas (`--dates-are-data`) y no se les declara contexto. Los otros 41 salen `NOT_DETECTED`. Una prueba fija la lectura de las 44 preguntas, sin índice ni búsqueda; no sirve para ajustar el detector con TEST.
+
+### Diagnóstico de vigencia
+
+Las métricas oficiales leen las etiquetas congeladas tal como están. Aparte, cada caso guarda `temporal_diagnostic`, calculado con la vigencia que aplicó **su única búsqueda**: no hay una segunda búsqueda ni llamadas de más al proveedor, y ninguna métrica sale de él.
+
+| Dimensión | Qué es | `V2-DEV-008`, estrategia A |
+|---|---|---:|
+| Literal oficial | Secciones etiquetadas halladas en el top 5 | 0/3 |
+| Máximo alcanzable en su fecha | Etiquetas de versiones dentro del alcance temporal del caso | 2/3 |
+| Vigente recuperada | De esas, las halladas en el top 5 | 0/2 |
+| Fuera de fecha recuperadas | Secciones devueltas de versiones fuera del alcance | 0 |
+
+El informe lista, por estrategia, los casos con máximo inferior a 1 o con secciones fuera de fecha, y cuenta aparte los que no tienen diagnóstico en ninguna estrategia (por ejemplo, por un error): de ellos no afirma nada. El máximo solo mira la vigencia: no descuenta la profundidad `k` ni una retirada de políticas por la señal temporal (§9).
+
 ### DEV medido: estrategia A (léxica)
 
 11 casos con evidencia relevante (`V2-DEV-012` no evaluable), PostgreSQL 17 desechable.
@@ -315,26 +363,74 @@ No se ha vuelto a barrer ni a elegir pesos. Una calibración futura necesita son
 
 ### Protección de TEST
 
-Cada evaluación guarda una huella: configuración completa, `index_id`, versiones de normalizador y serializador, hashes del benchmark y del catálogo, plan temporal, contenido del corpus guardado, modelos, hash del código y de `uv.lock`, y versiones de Python, PostgreSQL, pgvector y librerías; además del commit y el estado del árbol. **Antes de ejecutar TEST, de evaluar B, C o D o de usar Cohere quedan estos requisitos sin resolver:**
+Cada evaluación guarda una huella: configuración completa, `index_id`, versiones de normalizador y serializador, hashes del benchmark y del catálogo, plan temporal, contenido del corpus guardado, modelos, la configuración del cliente SDK que decide cuántos intentos hace una llamada (`max_retries`, política de reintentos y redirecciones; las estrategias de un experimento deben usar la misma), hash del código y de `uv.lock`, y versiones de Python, PostgreSQL, pgvector y librerías; además del commit y el estado del árbol. **Antes de ejecutar TEST, de evaluar B, C o D o de usar Cohere quedan estos límites:**
 
-1. La verificación del corpus y la huella no cubren los vectores: pueden sobrescribirse sin que cambien.
-2. El informe generado no muestra la limitación temporal de `V2-DEV-008`; solo figura en este documento.
-3. La frontera de datos (§12) no puede comprobar que el texto de una consulta sea sintético: depende de quien lo escribe y lo autoriza.
-4. La evaluación calcula un solo resultado de `V2-DEV-008`, el de su plan temporal. No calcula un segundo resultado que permita separar el efecto de la vigencia del de la recuperación.
-5. El plan temporal se declara por conjunto, no por caso: basta declarar TEST para que se ejecute.
-6. Con más de una política, `policy_status` es global y no dice a cuál corresponde.
-
-Además, al declarar el plan temporal de TEST hay que revisar sus preguntas: una que pida otro momento de la política, o con una fecha dudosa, buscada en `CURRENT`, no recibirá ninguna.
+1. Los vectores entran en la verificación y en la huella (abajo), pero el hash que los sella está en la misma base: no autentica a quien pueda escribir en ella.
+2. La frontera de datos (§12) no puede comprobar que el texto de una consulta sea sintético: depende de quien lo escribe y lo autoriza.
+3. Las métricas oficiales incluyen etiquetas que no regían en la fecha del caso; el diagnóstico de vigencia las muestra, no las corrige.
+4. La lista de casos de TEST que necesitan un contexto está fijada en el código a partir de una revisión de sus preguntas. La puerta comprueba que cada uno lo tenga, no que sea el acertado ni que no falte otro caso.
+5. Con más de una política hay dos limitaciones aceptadas (abajo, M-e y M-f).
 
 `compare-test` se niega, antes de ejecutar ninguna consulta, si:
 
-* el plan temporal no declara TEST (**hoy no lo declara**: primero hay que leer sus preguntas, sin mirar la evidencia);
+* el plan temporal no declara TEST, o alguno de los seis casos de la tabla falta o está incompleto (los nombra; no se carga ni se envía ninguna consulta);
 * el índice no es el corpus congelado;
 * el árbol de trabajo tiene cambios sin confirmar;
 * no hay una evaluación DEV correcta, con las cuatro estrategias y proveedores reales, de **esa misma huella**;
 * la base ya registra una ejecución de TEST con otra huella.
 
 No admite otra configuración ni proveedor. Es una ayuda, no una garantía: otra base de datos no conserva ese historial.
+
+Estas puertas son de la CLI. `evaluation.evaluate_strategy` es un componente interno, sin API pública: llamarlo desde Python no pasa por ellas.
+
+### Varias políticas: M-e y M-f
+
+Estado de ambas: **DEFERRED / ACCEPTED LIMITATION**. No están corregidas. Hoy el catálogo tiene una sola política (dos versiones).
+
+**M-e — Estado global de políticas.** `policy_status` solo es fiable en el alcance actual de una política. Cuando existan varias políticas, el resumen global puede resultar engañoso si sus estados individuales son diferentes. Para interpretar esos escenarios debe consultarse el detalle por versión.
+
+**M-f — Versiones entre políticas.** La resolución de versiones no está validada para varias políticas simultáneas. Un número de versión compartido puede ocultar una consulta histórica relativa a otra política y provocar una interpretación incorrecta.
+
+**Condición obligatoria de reapertura:** M-e y M-f deben resolverse antes de incorporar un segundo documento de tipo `INTERNAL_POLICY` al catálogo.
+
+### Integridad de los vectores
+
+**Sello.** Cada vector se guarda con el SHA-256 de una cabecera (`fac-embedding/1`, hash del texto, proveedor, modelo, espacio, tipo de entrada, dimensión y hash de los parámetros) seguida de sus bytes `float32`, tal como los devuelve `vector_send`. Los componentes se convierten a `float32` **antes** de validarlos, y esos mismos valores se escriben y se sellan. Se rechazan dimensión distinta de 1536, NaN, infinito, desbordamiento y vectores cuya norma pgvector no puede comparar: además del vector nulo, uno minúsculo o enorme puntúa 1.0 o NaN y quedaría el primero.
+
+| Proveedor | Parámetros sellados |
+|---|---|
+| Cohere | `output_dimension=1536`, `embedding_types=["float"]`, `truncate="NONE"`: los mismos que se envían |
+| Simulado | `algorithm="feature-hash-v1"`, `normalizer_version` |
+
+**Verificación.** Se recalcula todo en cada uso, sin caché, y se compara con lo que el servidor espera y con la ejecución `EMBED` que escribió la fila (proveedor, modelo, tipo de entrada, dimensión y parámetros).
+
+| Momento | Alcance |
+|---|---|
+| Búsqueda, antes de enviar o pagar la consulta | Unidades autorizadas del analista en esa fecha |
+| Búsqueda, **en la transacción `REPEATABLE READ` que ordena** (`vector_search` se niega sin ella) | Las mismas. Es la que decide |
+| `check_ready` | Unidades del analista en todas las versiones |
+| `check`, `embed` y evaluación | Todo el índice |
+
+Un solo problema en una unidad autorizada detiene B, C y D (`EmbeddingIntegrityError`); **A no lee los vectores y sigue igual**, y C y D no se degradan a A. Un vector dañado de otro expediente no bloquea ni se menciona. Códigos: `HASH_MISMATCH`, `UNSEALED`, `PROVIDER_MISMATCH`, `SPACE_MISMATCH`, `DIMENSION_MISMATCH`, `PARAMETERS_MISMATCH`, `RUN_MISMATCH`, `VECTOR_INVALID`, `UNIT_CONTENT_MISMATCH`. Una unidad sin vector sigue siendo «índice no listo». `ORPHAN` (vector sin unidad) y `DUPLICATE_VECTOR` (textos distintos, mismo vector) no detienen una búsqueda, pero sí una evaluación.
+
+**Nada se repara solo.** `embed` verifica lo guardado antes de la frontera de datos y de pagar, y se niega si algo está mal. La única salida es `discard-embeddings`, en dos pasos:
+
+1. **Inspección**, en una transacción de solo lectura: destino (`host:puerto/base`, identificador del clúster y de la base, sin credenciales), esquema, proveedor, modelo, cuántos vectores del modelo afecta, las filas inválidas o huérfanas con sus hashes y motivos (sin textos) y el SHA-256 del **plan**.
+2. **Confirmación**: `--confirm --plan <sha256> --target <host:puerto/base>`. Con las tablas de vectores, unidades y ejecuciones bloqueadas contra escritura, recalcula el plan y borra solo si es idéntico.
+
+El plan cubre el destino, el proveedor con sus parámetros, el total de vectores del modelo y, de cada fila, su clave, metadatos, ejecución, hashes, bytes, unidades y motivos. Cualquier diferencia, también otra base con las mismas filas, rechaza la confirmación sin borrar nada (código 3). Con `--target` equivocado no se escribe nada; con el plan equivocado queda la ejecución `FAILED`. El borrado queda en `retrieval_runs` (`EMBED`, `operation=DISCARD`). No toca documentos ni unidades, y los duplicados no se descartan por esta vía.
+
+**Antes de confirmar, lee el recuento.** `PARAMETERS_MISMATCH` u `ORPHAN` en muchas filas puede significar que cambió la configuración o que faltan unidades (un `build` pendiente), no que los vectores estén dañados: borrarlos obliga a pagarlos otra vez. El comando no sabe si una base es desechable.
+
+**Huella.** Incluye la identidad y el SHA-256 de `{unidad: hash recalculado}`. Una evaluación verifica el índice, ejecuta los casos y vuelve a calcularlo: si cambió, queda `FAILED`. TEST tampoco se ejecuta si la huella cambia después de sus puertas.
+
+**Límites.**
+
+* Quien escriba el vector **y** su hash pasa la búsqueda. Solo lo distingue una huella guardada fuera de la base: anota la del informe de DEV antes de TEST.
+* Quien controle además `retrieval_runs`, el código y los informes puede falsificar la huella.
+* Un cambio coherente que se deshaga durante la evaluación escapa a la comparación final.
+* El hash prueba conservación, no calidad: un vector mal calculado por el proveedor queda sellado. Cohere podría cambiar sus pesos sin cambiar el nombre del modelo.
+* El vector de la consulta se valida, pero no se guarda ni se sella.
 
 ### Limitaciones del benchmark
 
@@ -343,6 +439,86 @@ No admite otra configuración ni proveedor. Es una ayuda, no una garantía: otra
 * Con 50 unidades, 50 candidatos cubren casi todo lo que ve un analista: las métricas no extrapolan.
 
 ## 11. Observabilidad
+
+**Evaluaciones que no terminan.** La ejecución `EVALUATE` se guarda desde que empieza y tras cada caso, cada uno confirmado al momento. Si se detiene queda `FAILED` (o `RUNNING`, si se perdió la conexión o murió el proceso) con, en `outcome`:
+
+* `cases`: los casos terminados y el que la detuvo (`ABORTED`, que no es un `ERROR` del benchmark ni entra en ninguna métrica);
+* `billing`: las cuatro cifras de abajo, sobre los casos registrados y el que estaba en curso;
+* `open_calls`: las llamadas del caso en curso. Cada una se guarda **antes** de entregarla al SDK: si el proceso muere, queda `IN_FLIGHT`, sin resultado ni facturación conocidos;
+* `unverified_report`: el informe completo, si fallaron las comprobaciones finales;
+* la clase del error y, si es de integridad, sus códigos y unidades.
+
+Es evidencia, no un resultado: `report` y las puertas de TEST solo leen ejecuciones `SUCCEEDED`, cuyo `outcome` es el informe y nada más. De las palabras que coincidieron queda el número. Los casos quedan en la base; no se escribe archivo de informe.
+
+**Facturación de una evaluación.** Cada llamada deja un registro (`provider_calls` en cada caso): caso, estrategia, operación, estado, si se envió, si hubo respuesta, unidades informadas, clase del error y código HTTP. Sin textos ni mensajes. La evidencia parcial y el informe final calculan sus cifras con la misma función sobre esos registros; el informe las da por estrategia y, en `billing`, para toda la ejecución.
+
+| Cifra | Cuenta |
+|---|---|
+| `calls_with_reported_billing` | Llamadas enviadas cuyo proveedor informó unidades |
+| `calls_with_unknown_billing` | Llamadas enviadas sin ese dato: con éxito, con error, interrumpidas o en curso |
+| `provider_errors` | Llamadas enviadas que terminaron en error (`FAILED`), con o sin unidades |
+| `billed_units` | Suma de las unidades informadas, por operación. No se estima nada: sin dato no hay cero |
+
+| Estado | Significado |
+|---|---|
+| `REFUSED` | Rechazada aquí antes de enviar (frontera, endpoint, argumentos): no cuenta en ninguna cifra |
+| `IN_FLIGHT` | Enviada, sin resultado conocido |
+| `SUCCEEDED` / `FAILED` | Terminada; `responded` dice si el proveedor contestó |
+| `INTERRUPTED` | Enviada, y el programa dejó de esperar |
+
+* «Enviada» significa entregada al SDK. En un error de conexión puede que nada llegara al proveedor (`responded=false`): se cuenta como facturación desconocida, no como cero.
+* Los proveedores simulados no hacen llamadas: todas las cifras quedan vacías.
+* Una cifra cuenta llamadas lógicas, no intentos HTTP. `embed`, `evaluate-dev` y `compare-test` fijan `max_retries=0` en el SDK, así que coinciden. `search` conserva 2 reintentos: ante 500, 429 o un fallo de conexión una llamada puede ser hasta 3 intentos, y nada aquí dice cuáles cobra el proveedor.
+* Cada registro lleva además `sent_at` y `answered_at` (UTC), `response_id` (el identificador que devolvió el proveedor; `null` si no dio ninguno) y `units_unreadable` (informó algo que no es un recuento de unidades: la facturación queda desconocida). Sirven para conciliar con el panel del proveedor.
+* Las búsquedas sueltas (`search`) guardan su propio recuento, como antes; no usan este registro.
+
+### Facturación de `embed`
+
+`embed` usa el mismo registro y las mismas cifras. Hay una entrada por lote en `outcome.provider_calls`, con su número, los hashes de sus textos (nunca los textos) y `batch_state`:
+
+| `batch_state` | El lote |
+|---|---|
+| `NOT_SENT` | No salió |
+| `IN_FLIGHT` | Entregado al SDK; no se sabe cómo acabó |
+| `BILLING_KNOWN_NOT_STORED` | Terminó con unidades informadas y sus vectores no constan como guardados |
+| `BILLING_UNKNOWN_NOT_STORED` | Lo mismo, sin facturación informada |
+| `STORED` | Sus vectores están guardados: la marca se confirma en la misma transacción que los inserta |
+
+* La entrada se guarda como `IN_FLIGHT` **antes** de entregar el lote al SDK, y la facturación se confirma **antes** de insertar los vectores: si el `INSERT` falla o el proceso muere, se conserva.
+* `save_progress` exige actualizar exactamente la fila `RUNNING`; `finish_run` también, así que una ejecución cerrada no cambia de estado.
+* Los vectores de una respuesta no se pueden recuperar después: no se guardan antes del `INSERT` y el adaptador no tiene forma de pedir una respuesta anterior. Regenerarlos es enviar otra vez.
+* Los proveedores simulados no registran llamadas.
+
+### Lotes sin conciliar
+
+Un texto de un lote enviado que no está `STORED` **no se vuelve a enviar solo**, se conozca o no su facturación (también tras un 401, un 429 o un fallo de conexión): el siguiente `embed` que lo necesite se niega sin enviar nada.
+
+**Se resuelve texto a texto.** El par (lote original, texto) deja de estar bloqueado solo cuando existe un vector de ese texto, del mismo proveedor, modelo, `input_type` y parámetros, que supera la verificación de integridad (§10). Un reenvío que nombra el lote no libera nada por nombrarlo: los textos que no incluyó, o cuyo vector no quedó escrito o no verifica, siguen bloqueados, también si otra configuración de chunking produce ese mismo texto exacto. Si un vector desaparece, su texto vuelve a estar bloqueado. Los textos de lotes que sí terminaron `STORED` no tienen esta restricción.
+
+Alcance. La protección es por texto exacto (SHA-256), proveedor y modelo, dentro del historial de esta base. No reconoce el mismo contenido troceado de otra forma: con otro chunking, un embed normal puede enviar y pagar de nuevo contenido de un texto bloqueado. Otro modelo necesita sus propios vectores y solo exige las autorizaciones normales. Si se restaura una copia anterior, se recrea el esquema o se usa una base sin ese historial, los bloqueos posteriores se pierden y una confirmación ya usada puede volver a valer: revisa antes el consumo en el proveedor.
+
+En el plan, cada texto de un lote bloqueado lleva un estado:
+
+| Estado | Significa |
+|---|---|
+| `VECTOR_STORED` | Tiene un vector comprobado |
+| `BLOCKED_PENDING` | Bloqueado; este plan lo enviaría |
+| `OUTSIDE_CURRENT_PLAN` | Bloqueado y sin vector, fuera de lo que esta configuración indexa (otro chunking, o documento que no está `INGESTED`) |
+| `IN_LATER_ATTEMPT` | Bloqueado; figura en el intento posterior, aún sin conciliar, que lo incluyó |
+| `VECTOR_UNVERIFIED` | Tiene un vector que no supera la verificación: nada lo envía hasta descartarlo |
+
+`resend-unreconciled` sustituye la negativa en dos pasos:
+
+1. **Inspección** (solo lectura, sin clave): destino (clúster, host, puerto y base), proveedor, modelo y, por lote, ejecución, estado, hora UTC, facturación, riesgo de pagar dos veces, cuántos textos hay en cada estado y cada hash con el suyo; y el SHA-256 del plan, ligado a todo ello y al destino completo. `--batch RUN:N` limita el plan a esos lotes.
+2. **Confirmación** (`--confirm --plan --target`, con las dos autorizaciones): bajo un bloqueo de escritura vuelve a calcular el plan; si algo difiere, no envía nada. Antes de enviar guarda en la ejecución nueva `resend_authorization` (plan, fecha, usuario del sistema y de la base). Envía **solo** los textos del plan; `embed` completa después el resto.
+
+* El historial solo crece: el intento original queda como estaba, sin declarar si se cobró; el nuevo lleva `resend_of` y los hashes exactos que envió, y la autorización guarda los de cada lote.
+* La autorización vale una vez: entra en el hash del plan, así que aunque no llegara a enviarse nada hay que inspeccionar de nuevo.
+* No hay conciliación automática: mirar el consumo en el proveedor es tarea del operador.
+
+### Un `embed` a la vez
+
+`embed` y el reenvío toman sin esperar un bloqueo consultivo de sesión por proveedor y modelo (no por índice: los vectores se comparten entre índices). El segundo proceso se rechaza antes de llamar a nadie. El bloqueo va en la misma conexión que guarda el progreso: si se pierde, no se puede guardar ni, por tanto, enviar otro lote. PostgreSQL lo libera al cerrarse la sesión. `embed_index` exige una conexión `autocommit`.
 
 Cada búsqueda guarda en `retrieval_runs`: identificador de la solicitud (`request_id`, el `run_id`), SHA-256 y longitud de la consulta, analista, expedientes permitidos, estrategia, filtros, contexto temporal, versiones de política buscadas y excluidas, candidatos, resultados por sección con sus referencias, ranking completo, modelos, dimensión, latencia por etapa, unidades facturadas y clase del error. Nunca credenciales.
 
@@ -398,7 +574,7 @@ Consecuencia: un índice con cualquier documento ingerido ajeno al corpus no pue
 * El texto de la consulta (arriba).
 * Se fía del manifiesto, del catálogo y de los archivos del repositorio: quien pueda cambiarlos todos, o el código, puede cambiar lo que sale.
 * Protege las rutas del programa, no frente a código hostil dentro del mismo proceso, que podría usar el SDK directamente.
-* Los vectores guardados siguen fuera de la verificación y de la huella (§10).
+* Los vectores guardados no pasan por esta frontera: su integridad es la de §10, que no los autentica.
 
 ## 13. Pruebas y CI
 
@@ -415,5 +591,6 @@ Las automáticas no usan red ni claves. El job sin PostgreSQL ejecuta además el
 * El límite de 50 candidatos se aplica antes de agrupar por sección.
 * La normalización son reglas sencillas en español.
 * Una búsqueda densa casi siempre devuelve vecinos: en B, C y D `NO_RESULTS` es raro.
+* La verificación de vectores crece con las unidades autorizadas y se hace dos veces por búsqueda densa (`latency_ms.vector_precheck` y `vector_integrity`). Conviene revisar el diseño si supera 25 ms de p95 o 1000 unidades. Medido con 50 unidades en PostgreSQL 17 desechable y proveedores simulados: una verificación, 11 ms de p95; en la búsqueda, `vector_precheck` 24 ms de p95 (incluye abrir otra conexión) y `vector_integrity` 15 ms. **Las dos juntas superan los 25 ms** (unos 33 ms de mediana, de 57 ms por búsqueda).
 * De las consultas se guardan el hash y la longitud (§11), sin política de retención.
 * Una ejecución real envía a Cohere la consulta y el texto de las unidades del corpus sintético (§12). **No está autorizada para datos reales.**

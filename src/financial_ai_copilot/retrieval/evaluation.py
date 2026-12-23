@@ -9,13 +9,18 @@ No answer is generated, so no faithfulness, citation or tool metric is computed.
 Each case is searched with the policies in force at the ``reference_date`` of the benchmark,
 unless the temporal plan (``docs/v2_retrieval/evaluation_temporal.json``) declares another context
 for it. A plan is written from the question alone, never from the expected evidence.
+
+The official metrics read the frozen labels as they are. Some labels belong to a version that did
+not apply at the date of the case: ``temporal_diagnostic`` shows that apart, from the same search.
+No metric is computed from it.
 """
 
 import importlib
 import json
 import math
 import sys
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from contextlib import suppress
 from datetime import date
 from pathlib import Path
 from types import ModuleType
@@ -26,15 +31,24 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from financial_ai_copilot.ingestion.catalog import ROOT
+from financial_ai_copilot.retrieval import billing
 from financial_ai_copilot.retrieval.providers import ProviderError
 from financial_ai_copilot.retrieval.ranking import Scored
-from financial_ai_copilot.retrieval.search import Retriever, SearchOutcome, Strategy
+from financial_ai_copilot.retrieval.search import (
+    Retriever,
+    SearchOutcome,
+    Strategy,
+    recorded_detail,
+)
 from financial_ai_copilot.retrieval.temporal import TemporalContext, TemporalMode, parse_date
+from financial_ai_copilot.retrieval.vector_integrity import RetrievalStoreError
 from financial_ai_copilot.tools import AnalystContext
 
 BENCHMARK_ROOT = ROOT / "evals" / "v2"
 TEMPORAL_PLAN = ROOT / "docs" / "v2_retrieval" / "evaluation_temporal.json"
 METRICS = ("recall_at_1", "recall_at_3", "recall_at_5", "ndcg_at_5")
+# The TEST questions that name a time of the policy: each needs a context of its own.
+TEST_CASES_THAT_NEED_A_CONTEXT = tuple(f"V2-TEST-{n:03}" for n in (11, 33, 34, 35, 36, 37))
 
 
 class BenchmarkIntegrityError(RuntimeError):
@@ -200,11 +214,118 @@ def score_case(case: Any, ranked: Sequence[Scored]) -> dict[str, Any]:
     return record
 
 
+def temporal_diagnostic(
+    record: dict[str, Any], policy: dict[str, Any] | None
+) -> dict[str, Any] | None:
+    """The labels and the retrieved sections of a case against the validity that its own search
+    applied: a version outside the temporal scope of the case is out of date. None: the search
+    did not get to assess the policies."""
+    if policy is None:
+        return None
+    outside = {(v["document_id"], v["version"]) for v in policy["excluded_versions"]}
+
+    def out_of_date(section: str) -> bool:
+        document_id, version, _ = section.split("/")
+        return (document_id, version) in outside
+
+    relevant, retrieved = record["relevant_sections"], record["retrieved_sections"]
+    in_force = [s for s in relevant if not out_of_date(s)]
+    return {
+        "relevant_in_force": in_force,
+        "relevant_out_of_date": [s for s in relevant if out_of_date(s)],
+        "max_attainable_recall": len(in_force) / len(relevant) if relevant else None,
+        "in_force_found": {
+            f"recall_at_{k}": len(set(in_force) & set(retrieved[:k])) for k in (1, 3, 5)
+        },
+        "out_of_date_retrieved": [s for s in retrieved if out_of_date(s)],
+    }
+
+
 def nearest_rank(values: Sequence[float], percentile: float) -> float | None:
     ordered = sorted(values)
     if not ordered:
         return None
     return ordered[max(math.ceil(percentile * len(ordered)) - 1, 0)]
+
+
+def _without_words(record: dict[str, Any]) -> dict[str, Any]:
+    """The words that matched are words of the query: evidence keeps only their number."""
+    if "ranking" not in record:
+        return record
+    return {**record, "ranking": [recorded_detail(entry) for entry in record["ranking"]]}
+
+
+class Evidence:
+    """What a run holds while it has not finished: the cases that ended or were interrupted, the
+    provider calls of the one in progress, the billing figures of both and, once every case has
+    run, the report. None of it is a result: only a SUCCEEDED run is."""
+
+    def __init__(self, outcome: dict[str, Any], save: Callable[[dict[str, Any]], None]) -> None:
+        self._outcome, self._save = outcome, save
+        outcome.update(evidence_only=True, cases=[], open_calls=[])
+        self._publish()
+
+    def calls(self, records: list[dict[str, Any]]) -> None:
+        """The calls of the case in progress: saved before each is sent and when it ends."""
+        self._outcome["open_calls"] = records
+        self._publish()
+
+    def case(self, record: dict[str, Any]) -> None:
+        self._outcome["cases"].append(_without_words(record))
+        self._outcome["open_calls"] = []  # they are in the record now
+        self._publish()
+
+    def report(self, report: dict[str, Any]) -> None:
+        self._outcome["unverified_report"] = {
+            **report,
+            "strategies": {
+                label: {**value, "cases": [_without_words(c) for c in value["cases"]]}
+                for label, value in report["strategies"].items()
+            },
+        }
+        self._publish()
+
+    def _publish(self) -> None:
+        ended = [call for case in self._outcome["cases"] for call in case["provider_calls"]]
+        self._outcome["billing"] = billing.totals(ended + self._outcome["open_calls"])
+        self._save(self._outcome)
+
+
+def run_billing(strategies: dict[str, Any]) -> dict[str, Any]:
+    """The figures of a whole run, from the same call records as its evidence."""
+    return billing.totals(
+        call
+        for value in strategies.values()
+        for case in value["cases"]
+        for call in case["provider_calls"]
+    )
+
+
+class _CaseCalls:
+    """Collects the provider calls of one case."""
+
+    def __init__(self, case_id: str, strategy: str, publish: Callable[[list], None]) -> None:
+        self._case, self._strategy, self._publish = case_id, strategy, publish
+        self._calls: dict[int, billing.ProviderCall] = {}
+
+    def __call__(self, call: billing.ProviderCall) -> None:
+        self._calls[id(call)] = call
+        try:
+            self._publish(self.records())
+        except psycopg.Error as exc:  # never an ERROR case: nothing more may be sent unrecorded
+            raise RetrievalStoreError(
+                f"the provider call could not be recorded ({type(exc).__name__})"
+            ) from exc
+
+    def records(self) -> list[dict[str, Any]]:
+        return [
+            {"case_id": self._case, "strategy": self._strategy, **call.record()}
+            for call in self._calls.values()
+        ]
+
+
+def _billed_case(calls: list[dict[str, Any]]) -> dict[str, Any]:
+    return {"provider_calls": calls, "billed_units": billing.totals(calls)["billed_units"]}
 
 
 def summarize(cases: Sequence[Any], records: Sequence[dict[str, Any]]) -> dict[str, Any]:
@@ -231,12 +352,6 @@ def summarize(cases: Sequence[Any], records: Sequence[dict[str, Any]]) -> dict[s
     timed = ok if len(ok) == len(records) else []
     latencies = [r["latency_ms"]["total"] for r in timed]
     stages = sorted({stage for r in timed for stage in r["latency_ms"]} - {"total"})
-    billed: dict[str, dict[str, float]] = {}
-    for record in records:
-        for operation, units in record.get("billed_units", {}).items():
-            for unit, value in units.items():
-                totals_of = billed.setdefault(operation, {})
-                totals_of[unit] = totals_of.get(unit, 0) + value
     return {
         "metrics": metrics,
         "sections_found_over_relevant": {
@@ -254,11 +369,7 @@ def summarize(cases: Sequence[Any], records: Sequence[dict[str, Any]]) -> dict[s
                 for s in stages
             },
         },
-        "billed_units": billed,
-        "provider_errors": sum("provider_error" in r for r in records),
-        "calls_with_unknown_billing": sum(
-            not r.get("provider_error", {}).get("billing_known", True) for r in records
-        ),
+        **billing.totals(c for r in records for c in r.get("provider_calls", [])),
     }
 
 
@@ -270,12 +381,18 @@ def evaluate_strategy(
     *,
     corpus_verified: bool,
     plan: TemporalPlan | None = None,
+    on_case: Callable[[dict[str, Any]], None] = lambda _: None,
+    on_calls: Callable[[list[dict[str, Any]]], None] = lambda _: None,
 ) -> dict[str, Any]:
     """Every case of a set with the analyst that metrics.yaml fixes. An unfinished index aborts;
     a provider or database failure marks its case ERROR and it stays in the denominators.
 
     ``corpus_verified``: that ``corpus.verify_corpus`` found the frozen corpus and nothing else.
-    Without it there is no official result."""
+    Without it there is no official result.
+
+    ``on_case`` receives each case as it ends, with its provider calls, and the case that stopped
+    the evaluation as ABORTED: that one is in no report. ``on_calls`` receives the calls of the
+    case in progress, before each is sent and when it ends."""
     context = benchmark_context()
     plan = plan or load_temporal_plan()
     records = []
@@ -299,39 +416,59 @@ def evaluate_strategy(
                 for e in case.expected_evidence
             ],
         }
+        trace: dict[str, Any] = {}
+        calls = _CaseCalls(case.case_id, strategy.value, on_calls)
         try:
-            outcome: SearchOutcome = retriever.search(
-                case.user_query,
-                context=context,
-                strategy=strategy,
-                record=False,
-                temporal=temporal,
-            )
-        except (ProviderError, psycopg.Error) as exc:
-            relevant = sorted({_section(e) for e in case.expected_evidence if e.role == "RELEVANT"})
-            record |= {
-                "execution_status": "ERROR",
+            try:
+                with billing.observing(calls):
+                    outcome: SearchOutcome = retriever.search(
+                        case.user_query,
+                        context=context,
+                        strategy=strategy,
+                        record=False,
+                        temporal=temporal,
+                    )
+            except (ProviderError, psycopg.Error) as exc:
+                relevant = sorted(
+                    {_section(e) for e in case.expected_evidence if e.role == "RELEVANT"}
+                )
+                record |= {
+                    "execution_status": "ERROR",
+                    "error": type(exc).__name__,
+                    "relevant_sections": relevant,
+                    "metrics": None,
+                }
+                trace = getattr(exc, "search_trace", {})
+                if failure := trace.get("provider_error"):
+                    record["provider_error"] = failure
+            else:
+                trace = outcome.trace
+                record |= {
+                    "execution_status": "OK",
+                    "search_status": outcome.status.value,
+                    "policy_status": outcome.policy_status and outcome.policy_status.value,
+                    "temporal_resolution": outcome.temporal_signal
+                    and outcome.temporal_signal.status.value,
+                    **score_case(case, outcome.ranked),
+                    "candidate_budget": retriever.config.max_candidates,
+                    "latency_ms": outcome.trace["latency_ms"],
+                }
+                record["temporal_diagnostic"] = temporal_diagnostic(record, trace.get("policy"))
+            record |= _billed_case(calls.records())
+        except BaseException as exc:
+            trace = trace or getattr(exc, "search_trace", {})
+            aborted = {key: record[key] for key in ("case_id", "strategy", "category", "temporal")}
+            aborted |= {
+                "execution_status": "ABORTED",  # not an ERROR: it counts in no result
                 "error": type(exc).__name__,
-                "relevant_sections": relevant,
-                "metrics": None,
+                **_billed_case(calls.records()),
+                **{k: trace[k] for k in ("provider_error", "vector_integrity") if k in trace},
             }
-            trace = getattr(exc, "search_trace", {})
-            record["billed_units"] = trace.get("billed_units", {})
-            if failure := trace.get("provider_error"):
-                record["provider_error"] = failure
-        else:
-            record |= {
-                "execution_status": "OK",
-                "search_status": outcome.status.value,
-                "policy_status": outcome.policy_status and outcome.policy_status.value,
-                "temporal_resolution": outcome.temporal_signal
-                and outcome.temporal_signal.status.value,
-                **score_case(case, outcome.ranked),
-                "candidate_budget": retriever.config.max_candidates,
-                "latency_ms": outcome.trace["latency_ms"],
-                "billed_units": outcome.trace["billed_units"],
-            }
+            with suppress(psycopg.Error, RetrievalStoreError):  # must not hide why it stopped
+                on_case(aborted)
+            raise
         records.append(record)
+        on_case(record)
     settings = retriever.settings(strategy)
     simulated = any(
         settings.get(key, {}).get("provider") == "simulated" for key in ("embeddings", "reranker")
@@ -357,6 +494,71 @@ def evaluate_strategy(
 
 def _shown(value: float | None) -> str:
     return "—" if value is None else str(value)
+
+
+def _validity_diagnostic(strategies: dict[str, Any]) -> list[str]:
+    """The cases whose labels cannot all be reached at their date, or that were given a section
+    out of date, in every strategy. A case that no strategy diagnosed is counted apart: nothing
+    is said about what it could reach."""
+    records = {
+        label: {c["case_id"]: c for c in value["cases"]} for label, value in strategies.items()
+    }
+    seen = [c for cases in records.values() for c in cases.values() if c.get("temporal_diagnostic")]
+    cases = sorted({case_id for by_case in records.values() for case_id in by_case})
+    known = {c["case_id"] for c in seen}
+    unknown = [case_id for case_id in cases if case_id not in known]
+    flagged = sorted(
+        {
+            c["case_id"]
+            for c in seen
+            if c["temporal_diagnostic"]["relevant_out_of_date"]
+            or c["temporal_diagnostic"]["out_of_date_retrieved"]
+        }
+    )
+    title = "Diagnóstico de vigencia (no es una métrica oficial ni la sustituye)"
+    lines = []
+    if unknown:
+        lines += [
+            "",
+            f"{title}: {len(unknown)} de {len(cases)} casos sin diagnóstico en ninguna "
+            f"estrategia ({', '.join(unknown)}). No se sabe su máximo alcanzable.",
+        ]
+    if not flagged:
+        if known:
+            none = (
+                f"entre los {len(known)} casos con diagnóstico, ninguno tiene"
+                if unknown
+                else "ningún caso con"
+            )
+            lines += [
+                "",
+                f"{title}: {none} máximo alcanzable inferior a 1 ni secciones fuera de fecha "
+                "recuperadas.",
+            ]
+        return lines
+    lines += [
+        "",
+        f"{title}. Casos con máximo alcanzable inferior a 1 o con secciones fuera de fecha:",
+        "",
+        "| Caso | Estrategia | Literal oficial @5 | Máximo alcanzable en su fecha | "
+        "Vigente recuperada @5 | Secciones fuera de fecha recuperadas |",
+        "|---|---|---:|---:|---:|---:|",
+    ]
+    for case_id in flagged:
+        for label in sorted(records):
+            case = records[label][case_id]
+            found = case.get("temporal_diagnostic")
+            cells = ["—"] * 4  # the case ended in error
+            if found:
+                total, reachable = len(case["relevant_sections"]), len(found["relevant_in_force"])
+                cells = [
+                    f"{case['numerators']['recall_at_5']}/{total}" if total else "—",
+                    f"{reachable}/{total}" if total else "—",
+                    f"{found['in_force_found']['recall_at_5']}/{reachable}" if total else "—",
+                    str(len(found["out_of_date_retrieved"])),
+                ]
+            lines.append(f"| {case_id} | {label} | {' | '.join(cells)} |")
+    return lines
 
 
 def ablation_table(report: dict[str, Any]) -> str:
@@ -427,4 +629,5 @@ def ablation_table(report: dict[str, Any]) -> str:
         f"Vigencia: {reference_date()} salvo los casos declarados: "
         f"{', '.join(declared) or 'ninguno'}.",
     ]
+    lines += _validity_diagnostic(strategies)
     return "\n".join(lines) + "\n"

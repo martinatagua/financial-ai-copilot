@@ -4,8 +4,8 @@ This concerns the evaluation only. A search of the product may hold any ingested
 benchmark figure is only meaningful over these documents, in this state and with these units.
 
 What is expected is derived again from the frozen files (conversion and chunking) and compared
-with what is stored. The vectors themselves are not checked: they are identified by the hash of
-the text they were computed from.
+with what is stored. The vectors are not part of this check: ``vector_integrity.py`` verifies them,
+and their hashes enter the fingerprint of the experiment on their own.
 """
 
 from dataclasses import dataclass

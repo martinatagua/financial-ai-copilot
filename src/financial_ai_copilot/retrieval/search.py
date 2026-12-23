@@ -24,13 +24,15 @@ import hashlib
 import re
 import time
 from collections.abc import Callable
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from enum import StrEnum
+from functools import partial
 from typing import Any
 
 import psycopg
-from psycopg.rows import dict_row
+from psycopg.pq import TransactionStatus
+from psycopg.rows import dict_row, tuple_row
 
 from financial_ai_copilot.retrieval.boundary import (
     EMBED_QUERY,
@@ -47,7 +49,6 @@ from financial_ai_copilot.retrieval.providers import (
     EmbeddingProvider,
     ProviderError,
     Reranker,
-    check_compatible,
     check_rerank,
     check_vectors,
 )
@@ -78,6 +79,13 @@ from financial_ai_copilot.retrieval.temporal import (
     validity_of,
 )
 from financial_ai_copilot.retrieval.temporal_signal import TemporalSignal, read_temporal_signal
+from financial_ai_copilot.retrieval.vector_integrity import (
+    EmbeddingIdentity,
+    EmbeddingIntegrityError,
+    RetrievalStoreError,
+    canonical_vector,
+    verify_embeddings,
+)
 from financial_ai_copilot.tools import APPLICATION_ID_ARGUMENT_PATTERN, AnalystContext
 
 MAX_QUERY_CHARS = 2000
@@ -183,15 +191,6 @@ VECTOR_SQL = f"""
        AND e.input_type = 'search_document' AND e.embedding_space = %(space)s
      {_ORDER}
 """
-
-_MISSING_EMBEDDINGS_SQL = f"""
-    WITH authorized AS MATERIALIZED ({AUTHORIZED_SQL})
-    SELECT count(*) FROM authorized a WHERE NOT EXISTS (
-        SELECT 1 FROM {SCHEMA}.retrieval_embeddings e
-         WHERE e.content_sha256 = a.content_sha256 AND e.model = %(model)s
-           AND e.input_type = 'search_document' AND e.embedding_space = %(space)s)
-"""
-
 
 # Every version in every state: an unusable one still exists. ``stale`` counts the units of this
 # index that were built from another source or content than the document holds now.
@@ -369,35 +368,39 @@ def lexical_search(
         ]
 
 
-def require_embeddings(
-    conn: psycopg.Connection, model: str, space: str, filters: dict[str, Any]
-) -> None:
-    """Every authorized unit must have a comparable embedding."""
-    if not conn.execute(
-        "SELECT to_regclass(%s) IS NOT NULL", (f"{SCHEMA}.retrieval_embeddings",)
-    ).fetchone()[0]:
-        raise IndexNotReadyError("no embeddings table: pgvector is required (migration 007)")
-    params = {**filters, "model": model, "space": space}
-    if missing := conn.execute(_MISSING_EMBEDDINGS_SQL, params).fetchone()[0]:
-        raise IndexNotReadyError(f"{missing} units lack an embedding of {model}: run embed")
+def _require_snapshot(conn: psycopg.Connection) -> None:
+    """Two statements see the same rows only in one transaction that keeps its snapshot."""
+    alone = conn.autocommit and conn.info.transaction_status == TransactionStatus.IDLE
+    if not alone:
+        with conn.cursor(row_factory=tuple_row) as cursor:
+            isolation = cursor.execute("SHOW transaction_isolation").fetchone()[0]
+    if alone or isolation not in ("repeatable read", "serializable"):
+        raise RetrievalStoreError("vector search needs a REPEATABLE READ transaction")
 
 
 def vector_search(
     conn: psycopg.Connection,
     vector: list[float],
-    model: str,
-    space: str,
+    identity: EmbeddingIdentity,
     filters: dict[str, Any],
     limit: int,
     temporal: TemporalContext,
     assessment: PolicyAssessment,
+    *,
+    timed: Callable[[str], AbstractContextManager] = lambda _: nullcontext(),
 ) -> list[Scored]:
-    """Exact cosine search. Fails if any authorized unit has no comparable embedding: a partial
-    index must not look like a complete search."""
-    require_embeddings(conn, model, space, filters)
-    params = {**filters, "model": model, "space": space}
-    with conn.cursor(row_factory=dict_row) as cursor:
-        cursor.execute(VECTOR_SQL, {**params, "vector": vector_literal(vector), "limit": limit})
+    """Exact cosine search. Fails unless every authorized unit has an intact, comparable vector:
+    a partial or altered index must not look like a complete search.
+
+    ``conn`` must be in a REPEATABLE READ transaction, which is checked: what is verified is then
+    what is ranked."""
+    _require_snapshot(conn)
+    with timed("vector_integrity"):
+        verify_embeddings(conn, identity, AUTHORIZED_SQL, filters)
+    params = {**filters, "model": identity.model, "space": identity.space}
+    literal = vector_literal(canonical_vector(vector))
+    with timed("vector_sql"), conn.cursor(row_factory=dict_row) as cursor:
+        cursor.execute(VECTOR_SQL, {**params, "vector": literal, "limit": limit})
         return [
             Scored(
                 _candidate(row, temporal, assessment),
@@ -451,11 +454,11 @@ def _result_record(
         "validity_status": unit.validity_status,
         "temporal_mode": temporal.mode.value,
         "reference_date": temporal.reference_date.isoformat(),
-        **_recorded_detail(item.detail),
+        **recorded_detail(item.detail),
     }
 
 
-def _recorded_detail(detail: dict[str, Any]) -> dict[str, Any]:
+def recorded_detail(detail: dict[str, Any]) -> dict[str, Any]:
     """The words that matched are words of the query: only their number is kept."""
     matched = {"matched_terms": "matched_term_count", "matched_lexemes": "matched_lexeme_count"}
     return {
@@ -525,9 +528,8 @@ class Retriever:
         with self._reading() as conn:
             self._require_units(conn, filters["index_id"])
             if strategy.needs_embeddings:
-                provider = self.embeddings
-                space = check_compatible(provider.index_model, provider.query_model)
-                require_embeddings(conn, provider.index_model, space, filters)
+                identity = EmbeddingIdentity.of(self.embeddings)
+                verify_embeddings(conn, identity, AUTHORIZED_SQL, filters)
 
     @staticmethod
     def _require_units(conn: psycopg.Connection, index_id: str) -> None:
@@ -614,6 +616,8 @@ class Retriever:
                 }
                 if exc.billed_units is not None:
                     trace["billed_units"][exc.operation] = exc.billed_units
+            if isinstance(exc, EmbeddingIntegrityError):
+                trace["vector_integrity"] = exc.record  # units of this analyst only, no text
             if isinstance(exc, EgressDeniedError | EgressNotAuthorizedError):
                 trace.setdefault("egress", {"policy": POLICY})["refused"] = exc.record
             exc.search_trace = trace  # so that an evaluation keeps what was already billed
@@ -705,7 +709,7 @@ class Retriever:
         vector = None
         if strategy.needs_embeddings:
             provider = self.embeddings
-            space = check_compatible(provider.index_model, provider.query_model)
+            identity = EmbeddingIdentity.of(provider)
             texts = [outcome.query]
             if boundary := provider.boundary:
                 decision = {
@@ -717,11 +721,15 @@ class Retriever:
                 trace["egress"] = {"policy": POLICY, "query": decision}
                 texts = boundary.release_query(outcome.query)
                 decision.update(decision="ALLOWED", authorization="operator, synthetic data egress")
+            # Over an index that cannot be used, the query is neither sent nor paid for. What
+            # decides is the second verification, in the transaction that ranks.
+            with self._timed(timings, "vector_precheck"), self._reading() as conn:
+                verify_embeddings(conn, identity, AUTHORIZED_SQL, filters)
             with self._timed(timings, "query_embedding"):
                 response = provider.embed(texts, input_type="search_query")
             trace["billed_units"]["embed"] = response.billed_units
             check_vectors(response.vectors, 1)
-            vector = response.vectors[0]
+            vector = canonical_vector(response.vectors[0])
             trace["embedding"] = {
                 "index_model": provider.index_model,
                 "query_model": response.model,
@@ -739,17 +747,16 @@ class Retriever:
                     )
                 trace["lexical_candidates"] = len(lexical)
             if vector is not None:
-                with self._timed(timings, "vector_sql"):
-                    dense = vector_search(
-                        conn,
-                        vector,
-                        self.embeddings.index_model,
-                        space,
-                        filters,
-                        config.max_candidates,
-                        outcome.temporal,
-                        assessment,
-                    )
+                dense = vector_search(
+                    conn,
+                    vector,
+                    identity,
+                    filters,
+                    config.max_candidates,
+                    outcome.temporal,
+                    assessment,
+                    timed=partial(self._timed, timings),
+                )
                 trace["vector_candidates"] = len(dense)
 
         if strategy is Strategy.LEXICAL:

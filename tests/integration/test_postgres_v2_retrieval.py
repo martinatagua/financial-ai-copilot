@@ -147,6 +147,7 @@ def test_migrations_are_recorded_once(indexed):
     assert states == {
         "006_retrieval_units": "ALREADY_APPLIED",
         "007_retrieval_embeddings": expected,
+        "008_embedding_integrity": expected,
     }
 
 
@@ -736,7 +737,19 @@ def test_the_commands_run_with_simulated_providers(vector, command_line, tmp_pat
     assert historical["temporal"]["mode"] == "AS_OF"
     policy = [s for s in historical["retrieved_sections"] if s.startswith("SYN-POL-CRED/")]
     assert all(s.startswith("SYN-POL-CRED/1.0/") for s in policy)
-    assert "NO es una medida de calidad" in capsys.readouterr().out
+    # The official figure of the lexical strategy, and beside it what its date allowed.
+    found = historical["temporal_diagnostic"]
+    assert (historical["numerators"]["recall_at_5"], historical["denominator"]) == (0, 3)
+    assert found["max_attainable_recall"] == pytest.approx(2 / 3)
+    assert (found["in_force_found"]["recall_at_5"], len(found["relevant_in_force"])) == (0, 2)
+    assert all(
+        case["temporal_diagnostic"]["out_of_date_retrieved"] == []
+        for value in report["strategies"].values()
+        for case in value["cases"]
+    )
+    shown = capsys.readouterr().out
+    assert "NO es una medida de calidad" in shown
+    assert "| V2-DEV-008 | A | 0/3 | 2/3 | 0/2 | 0 |" in shown
 
 
 def test_without_a_key_dev_runs_the_lexical_strategy_and_says_what_is_pending(
@@ -746,6 +759,27 @@ def test_without_a_key_dev_runs_the_lexical_strategy_and_says_what_is_pending(
 
     printed = capsys.readouterr().out
     assert "PENDING_API_AUTHORIZATION: sin ejecutar dense, hybrid, rerank" in printed
+
+
+def test_one_plan_is_read_for_the_fingerprint_and_for_the_run(command_line, tmp_path, monkeypatch):
+    first = evaluation.load_temporal_plan()
+    changed = first.model_copy(update={"cases": {}})  # what a second read of the file could get
+    reads = []
+
+    def load():
+        reads.append(None)
+        return first if len(reads) == 1 else changed
+
+    monkeypatch.setattr(evaluation, "load_temporal_plan", load)
+
+    assert cli.main(["evaluate-dev", "--output", str(tmp_path)]) == 0
+
+    [report] = [json.loads(p.read_text("utf-8")) for p in tmp_path.glob("dev-*.json")]
+    assert len(reads) == 1
+    assert report["temporal_plan"] == first.model_dump()
+    assert report["experiment"]["identity"]["temporal_plan"] == report["temporal_plan"]
+    historical = next(c for c in report["strategies"]["A"]["cases"] if c["case_id"] == "V2-DEV-008")
+    assert historical["temporal"]["mode"] == "AS_OF"
 
 
 def test_dev_checks_the_index_as_the_analyst_it_evaluates_with(command_line, tmp_path, monkeypatch):
@@ -816,17 +850,19 @@ def test_compare_test_stops_before_any_query(vector, command_line, monkeypatch, 
     )
 
     paid_and_egress = ["compare-test", "--allow-paid-api", "--allow-synthetic-data-egress"]
-    # The temporal contexts of TEST are not declared.
+    declared = evaluation.load_temporal_plan()
+    undeclared = declared.model_copy(update={"declared_sets": ["dev"]})
+    monkeypatch.setattr(evaluation, "load_temporal_plan", lambda: undeclared)
     assert cli.main(paid_and_egress) == 1
     assert "not declared" in capsys.readouterr().err
 
-    declared = evaluation.load_temporal_plan().model_copy(update={"declared_sets": ["dev", "test"]})
     monkeypatch.setattr(evaluation, "load_temporal_plan", lambda: declared)
     with _connect() as conn:
         store.embed_index(conn, CONFIG, cohere_embeddings(client))
     embedded = len(double.requests)
     assert cli.main(paid_and_egress) == 1
-    assert capsys.readouterr().err  # no DEV evaluation of this experiment, or a dirty tree
+    refused = capsys.readouterr().err  # no DEV evaluation of this experiment, or a dirty tree
+    assert refused and "declared" not in refused
 
     assert len(double.requests) == embedded and loaded == []
 
@@ -1129,6 +1165,11 @@ def test_a_source_that_changed_is_not_retrieved_and_its_units_are_removed(mutabl
 
 def test_stored_vectors_of_another_space_stop_before_paying(vector, mutable):
     with _connect() as conn:
+        # Migration 008 refuses the alteration itself: what is tested here comes after.
+        conn.execute(
+            "ALTER TABLE v2_ingestion.retrieval_embeddings "
+            "DROP CONSTRAINT retrieval_embeddings_sealed"
+        )
         conn.execute("UPDATE v2_ingestion.retrieval_embeddings SET embedding_space = 'other'")
         embeddings = RecordingEmbeddings()
         with pytest.raises(providers.IncompatibleModelError, match="other"):

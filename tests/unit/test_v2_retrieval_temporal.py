@@ -192,8 +192,23 @@ def test_the_evaluation_uses_the_reference_date_of_the_benchmark():
         "origin": "EVALUATION_PLAN",
         "anchor_date": "2026-12-18",  # relative expressions count from the benchmark date
     }
-    assert plan.declared_sets == ["dev"]  # the questions of TEST have not been read
-    assert set(plan.cases) <= {c.case_id for c in evaluation.load_cases("dev")}
+    assert plan.declared_sets == ["dev", "test"]
+    assert {case_id: (c.mode, c.as_of) for case_id, c in plan.cases.items()} == {
+        "V2-DEV-008": ("AS_OF", "2026-07-01"),
+        "V2-TEST-011": ("AS_OF", "2026-11-30"),
+        "V2-TEST-033": ("AS_OF", "2026-10-20"),
+        "V2-TEST-034": ("ALL_VERSIONS", None),
+        "V2-TEST-035": ("ALL_VERSIONS", None),
+        "V2-TEST-036": ("CURRENT", None),
+        "V2-TEST-037": ("AS_OF", "2026-10-31"),
+    }
+    assert set(evaluation.TEST_CASES_THAT_NEED_A_CONTEXT) <= set(plan.cases)
+    # CURRENT for 036 is a declared decision, not the default of an undeclared case.
+    assert plan.context_for("V2-TEST-036").record() == {
+        "mode": "CURRENT",
+        "reference_date": "2026-12-18",
+        "origin": "EVALUATION_PLAN",
+    }
 
 
 def test_the_historical_case_cannot_reach_its_evidence_of_a_later_version():

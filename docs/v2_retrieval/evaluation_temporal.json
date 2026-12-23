@@ -1,11 +1,38 @@
 {
   "version": "1",
-  "declared_sets": ["dev"],
+  "declared_sets": ["dev", "test"],
   "cases": {
     "V2-DEV-008": {
       "mode": "AS_OF",
       "as_of": "2026-07-01",
       "reason": "La pregunta fija el 1 de julio de 2026: pide la regla que regía ese día. La evidencia congelada incluye además la sección S2 de la versión 2.0, publicada el 2026-10-12 y vigente desde el 2026-11-01, que no existía ni regía en esa fecha. Bajo AS_OF no puede recuperarse: el Recall máximo del caso es 2/3. El benchmark no se modifica."
+    },
+    "V2-TEST-011": {
+      "mode": "AS_OF",
+      "as_of": "2026-11-30",
+      "reason": "La pregunta pide las reglas que rigen desde noviembre de 2026. Un mes sin día se toma en su último día."
+    },
+    "V2-TEST-033": {
+      "mode": "AS_OF",
+      "as_of": "2026-10-20",
+      "reason": "La pregunta fija el 20 de octubre de 2026."
+    },
+    "V2-TEST-034": {
+      "mode": "ALL_VERSIONS",
+      "reason": "La pregunta compara el 31 de octubre de 2026 con el día siguiente, a los que pueden corresponder versiones distintas."
+    },
+    "V2-TEST-035": {
+      "mode": "ALL_VERSIONS",
+      "reason": "La pregunta da la fecha de recepción (28 de octubre de 2026) y la de resolución (20 de noviembre de 2026) y pregunta qué versión se aplica. Con AS_OF a la primera fecha, la segunda quedaría fuera y se retendrían las políticas."
+    },
+    "V2-TEST-036": {
+      "mode": "CURRENT",
+      "reason": "La pregunta nombra la versión 2.0 y pide sus fechas de publicación y entrada en vigor. CURRENT se declara a propósito, no por omisión."
+    },
+    "V2-TEST-037": {
+      "mode": "AS_OF",
+      "as_of": "2026-10-31",
+      "reason": "La pregunta se refiere a octubre de 2026. Un mes sin día se toma en su último día."
     }
   }
 }

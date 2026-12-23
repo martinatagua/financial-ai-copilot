@@ -406,7 +406,7 @@ def test_the_command_line_needs_two_separate_authorisations(
 ):
     client = double.client()
 
-    def cohere_client(*, authorized):
+    def cohere_client(*, authorized, **_options):
         if not authorized:
             raise providers.CredentialsRequiredError("PENDING_API_AUTHORIZATION: synthetic")
         return client

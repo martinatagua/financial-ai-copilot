@@ -1,9 +1,9 @@
 """What identifies an experiment, so that a TEST result cannot pass for one obtained otherwise.
 
 The digest covers the configuration, the index, the normaliser and serialiser, the frozen files,
-the temporal plan, the stored corpus, the models, the code itself (by content, so that committing
-it does not change the digest) and the database and library versions. The commit and the state of
-the working tree are recorded next to it.
+the temporal plan, the stored corpus, the models, the stored vectors, the code itself (by content,
+so that committing it does not change the digest) and the database and library versions. The commit
+and the state of the working tree are recorded next to it.
 """
 
 import hashlib
@@ -68,7 +68,10 @@ def experiment(
     manifest: dict[str, Any],
     temporal_plan: dict[str, Any],
     corpus_sha256: str,
+    vectors: dict[str, Any] | None,
 ) -> dict[str, Any]:
+    """``vectors``: ``VectorReport.fingerprint`` of the verified index; None: no strategy uses
+    them."""
     identity = {
         "config": config.model_dump(),
         "config_sha256": config.sha256,
@@ -81,6 +84,7 @@ def experiment(
         "temporal_plan": temporal_plan,
         "corpus_sha256": corpus_sha256,
         "models": models,
+        "vectors": vectors,
         "code_sha256": code_sha256(),
         "environment": environment(conn),
     }

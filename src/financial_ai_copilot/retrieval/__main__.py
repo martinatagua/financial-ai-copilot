@@ -3,6 +3,8 @@
     uv run --no-sync --env-file .env python -m financial_ai_copilot.retrieval check
     ... retrieval build
     ... retrieval embed --allow-paid-api --allow-synthetic-data-egress
+    ... retrieval resend-unreconciled                                  # inspects, sends nothing
+    ... retrieval resend-unreconciled --confirm --plan <sha> --target <db> --allow-paid-api ...
     ... retrieval search --strategy lexical "plazo máximo para capital de trabajo"
     ... retrieval search --as-of 2026-07-01 "vigencia de la visita de campo"
     ... retrieval search --all-versions "plazo máximo para capital de trabajo"
@@ -11,6 +13,8 @@
     ... retrieval calibrate-dev
     ... retrieval compare-test --allow-paid-api --allow-synthetic-data-egress
     ... retrieval report --set dev
+    ... retrieval discard-embeddings --provider simulated              # inspects, deletes nothing
+    ... retrieval discard-embeddings --provider simulated --confirm --plan <sha> --target <db>
 
 Real Cohere calls need ``COHERE_API_KEY`` and two separate authorisations: ``--allow-paid-api``
 (they are paid) and ``--allow-synthetic-data-egress`` (the query and synthetic texts leave this
@@ -34,11 +38,14 @@ unfinished index, 4 credentials or authorisation required.
 """
 
 import argparse
+import getpass
 import json
 import os
 import re
 import sys
 import uuid
+from collections import Counter
+from functools import partial
 from pathlib import Path
 
 import psycopg
@@ -53,6 +60,7 @@ from financial_ai_copilot.retrieval import (
     fingerprint,
     providers,
     store,
+    vector_integrity,
 )
 from financial_ai_copilot.retrieval.boundary import (
     AuthorizationRequiredError,
@@ -91,7 +99,9 @@ def _cohere(
 ) -> tuple[providers.EmbeddingProvider, providers.Reranker]:
     """Two separate decisions of the operator: to pay, and to let synthetic data leave. Both come
     from the command line, never from a document or a query."""
-    client = providers.cohere_client(authorized=args.allow_paid_api)
+    # embed and both evaluations fix the SDK retries: hidden attempts could not be reconciled.
+    options = {"max_retries": args.max_retries} if "max_retries" in args else {}
+    client = providers.cohere_client(authorized=args.allow_paid_api, **options)
     boundary = ProviderDataBoundary(config, egress_authorized=args.allow_synthetic_data_egress)
     boundary.require_egress()
     return (
@@ -149,6 +159,7 @@ def _check(config: RetrievalConfig, args) -> int:
                 "GROUP BY 1 ORDER BY 1"
             ).fetchall()
         print(f"Embeddings por modelo: {dict(embeddings or []) or 'ninguno'}")
+        intact = _check_vectors(conn, config, dict(embeddings or []))
         assigned = [
             row[0]
             for row in conn.execute(
@@ -176,6 +187,73 @@ def _check(config: RetrievalConfig, args) -> int:
     if not units:
         print("Falta construir el índice: ejecuta 'build'.")
         return 3
+    return 0 if intact else 3
+
+
+def _check_vectors(conn: psycopg.Connection, config: RetrievalConfig, stored: dict) -> bool:
+    """Strict inspection of what each provider stored. False: B, C and D would be refused."""
+    intact = True
+    for name in ("cohere", "simulated"):
+        identity = vector_integrity.identity_of(name, config)
+        if identity.model not in stored:
+            continue
+        try:
+            report = vector_integrity.inspect_index(conn, config.chunking.index_id, identity)
+        except store.IndexNotReadyError as exc:
+            print(f"Integridad de vectores: {exc}")
+            return False
+        counts: dict[str, int] = {}
+        for problem in (*report.problems, *report.orphans, *report.duplicates):
+            counts[problem.code] = counts.get(problem.code, 0) + 1
+        print(
+            f"Integridad de vectores ({name}): {report.units} unidades, "
+            f"{len(report.missing)} sin vector, problemas: {counts or 'ninguno'}"
+        )
+        intact = intact and not report.problems
+    return intact
+
+
+def _discard_embeddings(config: RetrievalConfig, args) -> int:
+    given = (args.confirm, args.plan is not None, args.target is not None)
+    if any(given) and not all(given):
+        raise ConfigError(
+            "--confirm, --plan and --target go together, as the inspection shows them"
+        )
+    identity = vector_integrity.identity_of(args.provider, config)
+    with _connect() as conn:
+        if args.confirm:
+            report = store.discard_embeddings(
+                conn, identity, plan_sha256=args.plan, target=args.target
+            )
+            plan = report.plan
+        else:
+            plan = store.plan_discard(conn, identity)
+    destination = plan.destination
+    print(
+        f"Destino: {destination.target} (clúster {destination.system_identifier}, "
+        f"base {destination.database_oid})"
+    )
+    print(
+        f"Alcance: esquema {store.SCHEMA}, proveedor {identity.provider}, modelo {identity.model}"
+    )
+    print(f"Vectores inválidos o huérfanos: {len(plan.rows)} de {plan.stored} del modelo")
+    for row in plan.rows:
+        print(
+            f"  contenido {row.content_sha256} {row.input_type} {','.join(row.codes)} "
+            f"proveedor {row.provider} run {row.run_id} "
+            f"hash guardado {(row.stored_sha256 or 'ninguno')[:12]} "
+            f"calculado {(row.computed_sha256 or 'ninguno')[:12]} "
+            f"bytes {row.vector_sha256[:12]} "
+            f"unidades: {', '.join(row.units) or 'ninguna'}"
+        )
+    print(f"Plan: {plan.digest}")
+    if args.confirm:
+        print(f"run_id {report.run_id}: {report.deleted} vectores borrados. Ejecuta 'embed'.")
+    else:
+        print(
+            "No se ha borrado nada. Para borrar exactamente este plan, tras revisarlo: "
+            f"--confirm --plan {plan.digest} --target {destination.target}"
+        )
     return 0
 
 
@@ -194,11 +272,20 @@ def _embed(config: RetrievalConfig, args) -> int:
     embeddings, _ = _providers(config, args)
     with _connect() as conn:
         report = store.embed_index(conn, config, embeddings)
+    return _print_embed(report, args)
+
+
+def _print_embed(report: store.EmbedReport, args) -> int:
+    if report.missing:
+        print(f"Quedan {report.missing} unidades sin vector: ejecuta 'embed'.")
+    unknown = report.billing["calls_with_unknown_billing"]
     print(
         f"run_id {report.run_id}: {report.model}, {report.created} creados, {report.reused} "
         f"reutilizados, {report.calls} llamadas, unidades facturadas "
         f"{report.billed_units or 'no informadas'}"
     )
+    if unknown:
+        print(f"ATENCIÓN: {unknown} llamadas enviadas sin facturación informada (retrieval_runs).")
     if report.egress:
         print(
             f"Frontera de datos: {len(report.egress['eligible'])} documentos elegibles, "
@@ -207,6 +294,91 @@ def _embed(config: RetrievalConfig, args) -> int:
     if args.provider == "simulated":
         print("Proveedor simulado: estos vectores no son semánticos.")
     return 0
+
+
+def _operator() -> str:
+    """Who confirms, as far as this prototype knows: the user of the operating system."""
+    try:
+        return getpass.getuser()
+    except (KeyError, OSError):
+        return "unknown"
+
+
+def _print_resend_plan(plan: store.ResendPlan) -> None:
+    destination, identity = plan.destination, plan.identity
+    print(
+        f"Destino: {destination.target} (clúster {destination.system_identifier}, "
+        f"base {destination.database_oid})"
+    )
+    print(
+        f"Alcance: esquema {store.SCHEMA}, índice {plan.index_id}, proveedor "
+        f"{identity.provider}, modelo {identity.model}"
+    )
+    print(
+        f"Lotes con textos bloqueados en el plan: {len(plan.batches)}. Textos que se enviarían "
+        f"con esta configuración: {plan.texts}"
+    )
+    for batch in plan.batches:
+        counts = Counter(batch["texts"].values())
+        billed = (
+            f"conocida {batch['billed_units']}: enviarlo otra vez se vuelve a pagar"
+            if batch["billing_reported"]
+            else "desconocida: puede haberse cobrado y enviarlo otra vez puede pagarlo dos veces"
+        )
+        print(f"  lote {batch['ref']} (ejecución {batch['run_id']}, lote {batch['batch']})")
+        print(f"    estado {batch['batch_state']}, llamada {batch['call_status']}")
+        print(f"    enviado (UTC) {batch['sent_at']}")
+        print(f"    facturación {billed}")
+        print(
+            f"    textos {len(batch['texts'])}: "
+            + ", ".join(f"{name} {counts[name]}" for name in store.TEXT_STATES)
+        )
+        for previous in batch["resend_of"]:
+            print(f"    fue reenvío de {previous}")
+        for given in batch["authorizations"]:
+            print(
+                f"    autorización anterior: {given['authorized_at']}, plan "
+                f"{given['plan_sha256'][:12]}, ejecución {given['run_id']}"
+            )
+        for sha, state in batch["texts"].items():
+            print(f"      {sha} {state}")
+    if plan.not_selected:
+        print(f"Fuera del plan, siguen bloqueados: {', '.join(plan.not_selected)}")
+    if plan.batches:
+        print(
+            f"Solo {store.VECTOR_STORED} (vector comprobado) deja de estar bloqueado. "
+            f"{store.OUTSIDE_CURRENT_PLAN}: sin vector y fuera de esta configuración."
+        )
+    print(f"Plan: {plan.digest}")
+
+
+def _resend_unreconciled(config: RetrievalConfig, args) -> int:
+    given = (args.confirm, args.plan is not None, args.target is not None)
+    if any(given) and not all(given):
+        raise ConfigError(
+            "--confirm, --plan and --target go together, as the inspection shows them"
+        )
+    selection = tuple(args.batch)
+    if not args.confirm:  # reads only: no key, no authorisation, no provider
+        identity = vector_integrity.identity_of(args.provider, config)
+        with _connect() as conn:
+            plan = store.plan_resend(conn, config, identity, selection)
+        _print_resend_plan(plan)
+        if plan.batches and not plan.texts:
+            print("Nada que enviar con esta configuración: los textos bloqueados siguen así.")
+        if plan.texts:
+            chosen = "".join(f" --batch {ref}" for ref in selection)
+            print(
+                "No se ha enviado nada. Revisa el consumo en el proveedor. Para reenviar "
+                f"exactamente este plan: --confirm --plan {plan.digest} --target "
+                f"{plan.destination.target}{chosen} --allow-paid-api --allow-synthetic-data-egress"
+            )
+        return 0
+    embeddings, _ = _providers(config, args)
+    confirmation = store.ResendConfirmation(args.plan, args.target, _operator(), selection)
+    with _connect() as conn:
+        report = store.embed_index(conn, config, embeddings, resend=confirmation)
+    return _print_embed(report, args)
 
 
 def _print_temporal(signal: TemporalSignal) -> None:
@@ -317,10 +489,36 @@ def _save(report: dict, output: Path) -> Path:
     return path
 
 
+def _vectors(conn: psycopg.Connection, config: RetrievalConfig, retrievers: dict) -> dict | None:
+    """What identifies the vectors the strategies would rank, after a strict verification of the
+    whole index. None: none of them uses vectors."""
+    embeddings = next((r.embeddings for r in retrievers.values() if r.embeddings), None)
+    if embeddings is None:
+        return None
+    identity = vector_integrity.EmbeddingIdentity.of(embeddings)
+    report = vector_integrity.inspect_index(conn, config.chunking.index_id, identity)
+    return report.require(identity, strict=True).fingerprint(identity)
+
+
+def _model(models: dict, role: str, provider, described: dict) -> None:
+    """One provider per role for the whole experiment, with the client settings that decide how
+    many attempts a call can make: they are part of the fingerprint."""
+    if settings := getattr(provider, "sdk_settings", None):
+        described["client"] = settings
+    if models[role] not in (None, described):
+        raise ConfigError(f"the strategies do not use one configuration of {role}")
+    models[role] = described
+
+
 def _preflight(
-    conn: psycopg.Connection, config: RetrievalConfig, retrievers: dict
+    conn: psycopg.Connection,
+    config: RetrievalConfig,
+    retrievers: dict,
+    plan: evaluation.TemporalPlan,
 ) -> tuple[dict, corpus.CorpusReport, dict]:
-    """(manifest, corpus, experiment). Stops unless the index is the frozen corpus."""
+    """(manifest, corpus, experiment). Stops unless the index is the frozen corpus.
+
+    ``plan`` is the one the cases are searched with: the fingerprint reads none of its own."""
     manifest = evaluation.verify_benchmark()
     if not store._exists(conn, "retrieval_units"):
         raise store.IndexNotReadyError("no retrieval tables: run build first")
@@ -332,31 +530,119 @@ def _preflight(
     models: dict = {"embeddings": None, "reranker": None}
     for retriever in retrievers.values():
         if embeddings := retriever.embeddings:
-            models["embeddings"] = {
-                "provider": embeddings.name,
-                "index_model": embeddings.index_model,
-                "query_model": embeddings.query_model,
-            }
+            _model(
+                models,
+                "embeddings",
+                embeddings,
+                {
+                    "provider": embeddings.name,
+                    "index_model": embeddings.index_model,
+                    "query_model": embeddings.query_model,
+                },
+            )
         if reranker := retriever.reranker:
-            models["reranker"] = {"provider": reranker.name, "model": reranker.model}
+            _model(
+                models, "reranker", reranker, {"provider": reranker.name, "model": reranker.model}
+            )
     experiment = fingerprint.experiment(
         conn,
         config,
         models=models,
         manifest=manifest,
-        temporal_plan=evaluation.load_temporal_plan().model_dump(),
+        temporal_plan=plan.model_dump(),
         corpus_sha256=report.snapshot_sha256,
+        vectors=_vectors(conn, config, retrievers),
     )
     return manifest, report, experiment
 
 
+def _run_cases(
+    conn: psycopg.Connection,
+    config: RetrievalConfig,
+    retrievers: dict,
+    run_id: str,
+    outcome: dict,
+    name: str,
+    pending: list[str],
+    manifest: dict,
+    checked: corpus.CorpusReport,
+    experiment: dict,
+    cases: list,
+    plan,
+) -> dict:
+    """Every case of every strategy, and the final checks. What is done is saved as it happens."""
+    evidence = evaluation.Evidence(outcome, partial(store.save_progress, conn, run_id))
+    report = {
+        "run_id": run_id,
+        "set": name,
+        "config_sha256": config.sha256,
+        "fingerprint": experiment["digest"],
+        "experiment": experiment,
+        "benchmark_version": manifest["benchmark_version"],
+        "benchmark_status": manifest["status"],
+        "benchmark_files": manifest["files"],
+        "analyst_id": evaluation.benchmark_context().analyst_id,
+        "temporal_plan": plan.model_dump(),
+        "pending_strategies": pending,
+        "strategies": {
+            strategy.label: evaluation.evaluate_strategy(
+                retriever,
+                strategy,
+                name,
+                cases,
+                corpus_verified=checked.ok,
+                plan=plan,
+                on_case=evidence.case,
+                on_calls=evidence.calls,
+            )
+            for strategy, retriever in retrievers.items()
+        },
+    }
+    report["billing"] = evaluation.run_billing(report["strategies"])
+    evidence.report(report)  # before the checks that may reject it
+    after = corpus.verify_corpus(conn, config, manifest, evaluation.benchmark_context().analyst_id)
+    if after.snapshot_sha256 != checked.snapshot_sha256 or not after.ok:
+        raise corpus.CorpusMismatchError("the corpus changed during the evaluation")
+    if _vectors(conn, config, retrievers) != experiment["identity"]["vectors"]:
+        raise vector_integrity.EmbeddingIntegrityError("the vectors changed during the evaluation")
+    return report
+
+
+def _require_test_plan(plan: evaluation.TemporalPlan) -> None:
+    """A case without a declared context is searched in CURRENT: for these that has to be a
+    decision, not an omission."""
+    if "test" not in plan.declared_sets:
+        raise ConfigError(
+            "the temporal contexts of TEST are not declared: read its questions (not its "
+            "evidence), add them to evaluation_temporal.json and rerun DEV"
+        )
+    if missing := [c for c in evaluation.TEST_CASES_THAT_NEED_A_CONTEXT if c not in plan.cases]:
+        raise ConfigError(
+            f"TEST needs a declared temporal context for {', '.join(missing)}: add it to "
+            "evaluation_temporal.json and rerun DEV. No query was loaded or sent"
+        )
+
+
 def _evaluate(
-    config: RetrievalConfig, name: str, retrievers: dict, pending: list[str], output: Path
+    config: RetrievalConfig,
+    name: str,
+    retrievers: dict,
+    pending: list[str],
+    output: Path,
+    *,
+    gated: str | None = None,
+    plan: evaluation.TemporalPlan | None = None,
 ) -> int:
+    """``gated``: the fingerprint that passed the gates of TEST. Nothing runs under another.
+    ``plan``: the one that passed them. It is read here only when none is given, once."""
+    plan = plan or evaluation.load_temporal_plan()
+    if name == "test":  # the plan that the cases will be searched with
+        _require_test_plan(plan)
     cases = evaluation.load_cases(name)
-    plan = evaluation.load_temporal_plan()
     with _connect() as conn:
-        manifest, checked, experiment = _preflight(conn, config, retrievers)
+        manifest, checked, experiment = _preflight(conn, config, retrievers, plan)
+        if gated is not None and experiment["digest"] != gated:
+            raise ConfigError("the experiment changed after the gates of TEST: nothing was run")
         settings = {
             "set": name,
             "config_sha256": config.sha256,
@@ -369,30 +655,31 @@ def _evaluate(
             run_id,
             outcome,
         ):
-            report = {
-                "run_id": run_id,
-                "set": name,
-                "config_sha256": config.sha256,
-                "fingerprint": experiment["digest"],
-                "experiment": experiment,
-                "benchmark_version": manifest["benchmark_version"],
-                "benchmark_status": manifest["status"],
-                "benchmark_files": manifest["files"],
-                "analyst_id": evaluation.benchmark_context().analyst_id,
-                "temporal_plan": plan.model_dump(),
-                "pending_strategies": pending,
-                "strategies": {
-                    strategy.label: evaluation.evaluate_strategy(
-                        retriever, strategy, name, cases, corpus_verified=checked.ok, plan=plan
-                    )
-                    for strategy, retriever in retrievers.items()
-                },
-            }
-            after = corpus.verify_corpus(
-                conn, config, manifest, evaluation.benchmark_context().analyst_id
-            )
-            if after.snapshot_sha256 != checked.snapshot_sha256 or not after.ok:
-                raise corpus.CorpusMismatchError("the corpus changed during the evaluation")
+            try:
+                report = _run_cases(
+                    conn,
+                    config,
+                    retrievers,
+                    run_id,
+                    outcome,
+                    name,
+                    pending,
+                    manifest,
+                    checked,
+                    experiment,
+                    cases,
+                    plan,
+                )
+            except BaseException as exc:
+                if isinstance(exc, vector_integrity.EmbeddingIntegrityError):
+                    outcome["vector_integrity"] = exc.record
+                print(
+                    f"run_id {run_id}: la evaluación no terminó. Lo ejecutado queda en "
+                    "retrieval_runs como evidencia, no como resultado.",
+                    file=sys.stderr,
+                )
+                raise
+            outcome.clear()  # a finished run holds its report and nothing else
             outcome.update(report)
     path = _save(report, output)
     print(evaluation.ablation_table(report))
@@ -463,26 +750,25 @@ def _check_test_gates(conn: psycopg.Connection, experiment: dict) -> None:
 def _compare_test(config: RetrievalConfig, args) -> int:
     """The four strategies with real providers and the preselected configuration, or nothing."""
     embeddings, reranker = _cohere(config, args)
-    if "test" not in evaluation.load_temporal_plan().declared_sets:
-        raise ConfigError(
-            "the temporal contexts of TEST are not declared: read its questions (not its "
-            "evidence), add them to evaluation_temporal.json and rerun DEV"
-        )
+    plan = evaluation.load_temporal_plan()
+    _require_test_plan(plan)
     retrievers = {
         strategy: Retriever(conninfo_from_env(), config, embeddings=embeddings, reranker=reranker)
         for strategy in Strategy
     }
     with _connect() as conn:
-        _, _, experiment = _preflight(conn, config, retrievers)
+        _, _, experiment = _preflight(conn, config, retrievers, plan)
         _check_test_gates(conn, experiment)
     for strategy, retriever in retrievers.items():  # before any TEST query is run
         retriever.check_ready(evaluation.benchmark_context(), strategy)
-    return _evaluate(config, "test", retrievers, [], args.output)
+    return _evaluate(
+        config, "test", retrievers, [], args.output, gated=experiment["digest"], plan=plan
+    )
 
 
 def _calibrate_dev(config: RetrievalConfig, args) -> int:
     with _connect() as conn:
-        _preflight(conn, config, {})
+        _preflight(conn, config, {}, evaluation.load_temporal_plan())
     report = calibration.calibrate(conninfo_from_env(), config)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(
@@ -559,7 +845,14 @@ def _parser() -> argparse.ArgumentParser:
 
     command("check", _check)
     command("build", _build)
-    command("embed", _embed, provider=True, paid=True)
+    embed = command("embed", _embed, provider=True, paid=True)
+    embed.set_defaults(max_retries=0)
+    resend = command("resend-unreconciled", _resend_unreconciled, provider=True, paid=True)
+    resend.set_defaults(max_retries=0)
+    resend.add_argument("--batch", action="append", default=[], metavar="RUN:N")
+    resend.add_argument("--confirm", action="store_true", help="send the inspected plan")
+    resend.add_argument("--plan", help="with --confirm: the SHA-256 that the inspection showed")
+    resend.add_argument("--target", help="with --confirm: the host:port/database it showed")
     search = command("search", _search, provider=True, paid=True)
     search.add_argument("query")
     search.add_argument("--strategy", choices=[s.value for s in Strategy], default="lexical")
@@ -575,14 +868,23 @@ def _parser() -> argparse.ArgumentParser:
     search.add_argument("--json", action="store_true", help="print the full trace")
     search.add_argument("--chars", type=int, default=300, help="characters shown per result")
     dev = command("evaluate-dev", _evaluate_dev, provider=True, paid=True, output=True)
+    dev.set_defaults(max_retries=0)
     dev.add_argument("--strategies", default=",".join(s.value for s in Strategy))
     calibrate = command("calibrate-dev", _calibrate_dev)
     calibrate.add_argument("--output", type=Path, default=DEFAULT_OUTPUT / "dev-calibration.json")
     # No --config and no --provider: TEST uses the preselected values and the real models.
-    command("compare-test", _compare_test, config=False, paid=True, output=True)
+    compare = command("compare-test", _compare_test, config=False, paid=True, output=True)
+    compare.set_defaults(max_retries=0)
     report = command("report", _report, output=True)
     report.add_argument("--set", choices=("dev", "test"), default="dev")
     report.add_argument("--run-id", type=uuid.UUID)
+    discard = command("discard-embeddings", _discard_embeddings)
+    discard.add_argument("--provider", choices=("cohere", "simulated"), required=True)
+    discard.add_argument(
+        "--confirm", action="store_true", help="delete an inspected plan; without it, only list"
+    )
+    discard.add_argument("--plan", help="with --confirm: the SHA-256 the inspection showed")
+    discard.add_argument("--target", help="with --confirm: the host:port/database it showed")
     return parser
 
 
@@ -613,6 +915,24 @@ def main(argv: list[str] | None = None) -> int:
     ) as exc:
         print(f"Configuración o benchmark no válidos: {exc}", file=sys.stderr)
         return 1
+    except vector_integrity.EmbeddingIntegrityError as exc:
+        print(f"Integridad de vectores: {exc}", file=sys.stderr)
+        for item in exc.record.get("problems", []):
+            print(
+                f"  {item['code']} contenido {item['content_sha256'][:12]} "
+                f"unidades: {', '.join(item['units']) or 'ninguna'}",
+                file=sys.stderr,
+            )
+        return 3
+    except (store.UnreconciledCallsError, store.EmbedInProgressError) as exc:
+        print(f"Embed no enviado: {exc}", file=sys.stderr)
+        return 3
+    except store.ResendRefusedError as exc:
+        print(f"Reenvío rechazado: {exc}", file=sys.stderr)
+        return 3
+    except store.DiscardRefusedError as exc:
+        print(f"Descarte rechazado: {exc}", file=sys.stderr)
+        return 3
     except (providers.ProviderError, store.IndexNotReadyError) as exc:
         print(f"No se pudo completar la búsqueda o la indexación: {exc}", file=sys.stderr)
         return 3

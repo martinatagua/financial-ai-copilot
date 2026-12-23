@@ -690,3 +690,43 @@ def test_financial_dates_stay_data_next_to_a_policy_identifier(query, date_of_da
 
     assert signal.status is TemporalResolution.NOT_DETECTED
     assert signal.data_dates == (date_of_data,)
+
+
+# --------------------------------------------------------------------------- TEST without a plan
+
+WITHOUT_PLAN = [f"V2-TEST-{n:03}" for n in range(1, 51) if n not in (11, 33, 34, 35, 36, 37)]
+# Reviewed question by question: these date facts of a file, and CURRENT cannot tell that.
+DATED_DATA = {
+    "V2-TEST-031": ("2026-11",),
+    "V2-TEST-032": ("2025-12-31", "2026-11-30"),
+    "V2-TEST-041": ("2026-11",),
+}
+
+
+@pytest.fixture(scope="module")
+def questions():
+    return {case.case_id: case for case in evaluation.load_cases("test")}
+
+
+def test_the_questions_without_a_plan_are_the_other_44(questions):
+    planned = {c for c in evaluation.load_temporal_plan().cases if c.startswith("V2-TEST-")}
+
+    assert len(WITHOUT_PLAN) == 44 and not planned & set(WITHOUT_PLAN)
+    assert planned | set(WITHOUT_PLAN) == set(questions)
+
+
+@pytest.mark.parametrize("case_id", WITHOUT_PLAN)
+def test_a_test_question_without_a_plan_reads_as_reviewed(questions, case_id):
+    """The words of the question only: no index, no search, no provider."""
+    case = questions[case_id]
+    temporal = evaluation.load_temporal_plan().context_for(case_id)
+
+    signal = read_temporal_signal(case.user_query, temporal, ("2.0",), policy_ids=("SYN-POL-CRED",))
+
+    assert (temporal.mode.value, temporal.origin) == ("CURRENT", "BENCHMARK")
+    if dates := DATED_DATA.get(case_id):
+        assert signal.status is AMBIGUOUS and signal.context_required  # policies withheld
+        assert signal.unclear_dates == dates and signal.policy_dates == ()
+        assert not any(e.document_id == "SYN-POL-CRED" for e in case.expected_evidence)
+    else:
+        assert signal.status is TemporalResolution.NOT_DETECTED and not signal.context_required

@@ -20,6 +20,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol
 
+from financial_ai_copilot.retrieval import NORMALIZER_VERSION, billing
 from financial_ai_copilot.retrieval.boundary import (
     EMBED_DOCUMENTS,
     EMBED_QUERY,
@@ -101,6 +102,7 @@ class EmbeddingProvider(Protocol):
     index_model: str
     query_model: str
     boundary: ProviderDataBoundary | None  # None: in process, nothing leaves
+    parameters: Mapping[str, Any]  # what generates a document vector, besides the model
 
     def embed(self, texts: Sequence[str], *, input_type: InputType) -> EmbeddingResponse: ...
 
@@ -222,17 +224,109 @@ def _failure(
         detail = type(exc).__name__ + (f", HTTP {status}" if isinstance(status, int) else "")
         error = kind(f"cohere {operation} failed ({detail})")
     error.operation = operation
-    if response is not None:  # the call was answered, so it was billed
-        error.billed_units = _billed(response) or None
+    units, _ = _reported(None if isinstance(exc, str) else exc, response)
+    error.billed_units = units or None
     return error
 
 
-def _billed(response: Any) -> dict[str, float]:
-    meta = getattr(response, "meta", None)
-    units = getattr(meta, "billed_units", None)
+def _read_units(units: Any) -> tuple[dict[str, float], bool]:
+    """(units, unreadable). Never raises: an answer is kept whatever its bill looks like. Anything
+    that is not a finite, non-negative number makes the whole report unreadable: a bill that is
+    partly understood is unknown, never smaller."""
     if units is None:
-        return {}
-    return {k: v for k, v in units.model_dump().items() if isinstance(v, int | float)}
+        return {}, False
+    try:
+        if not isinstance(units, dict):
+            units = units.model_dump()
+        present = {name: value for name, value in units.items() if value is not None}
+        readable = all(
+            isinstance(value, int | float)
+            and not isinstance(value, bool)
+            and math.isfinite(value)
+            and value >= 0
+            for value in present.values()
+        )
+    except Exception:
+        return {}, True
+    return (present, False) if readable else ({}, True)
+
+
+def _reported(exc: Exception | None, response: Any) -> tuple[dict[str, float], bool]:
+    """What a call reported: in its response, or in the body of its HTTP error."""
+    if response is not None:
+        return _billed(response)
+    body = getattr(exc, "body", None)
+    meta = body.get("meta") if isinstance(body, dict) else getattr(body, "meta", None)
+    if meta is None:
+        return {}, False
+    if isinstance(meta, dict):
+        return _read_units(meta.get("billed_units"))
+    if not hasattr(meta, "billed_units"):
+        return {}, True
+    return _read_units(meta.billed_units)
+
+
+def _response_id(exc: Exception | None, response: Any) -> str | None:
+    """The identifier the provider put in its answer, if any."""
+    source = response if response is not None else getattr(exc, "body", None)
+    value = source.get("id") if isinstance(source, dict) else getattr(source, "id", None)
+    return value[:128] if isinstance(value, str) and value else None
+
+
+def _note_answer(
+    call: billing.OpenCall,
+    response: Any,
+    exc: Exception | None = None,
+    http_status: int | None = None,
+) -> dict[str, float]:
+    units, unreadable = _reported(exc, response)
+    call.answered(
+        units,
+        unreadable=unreadable,
+        response_id=_response_id(exc, response),
+        http_status=http_status,
+    )
+    return units
+
+
+def _note_failure(call: billing.OpenCall, exc: Exception, response: Any) -> None:
+    status = getattr(exc, "status_code", None)
+    status = status if isinstance(status, int) else None
+    if response is not None or status is not None:  # otherwise nothing came back
+        _note_answer(call, response, exc, status)
+    call.call.error = type(exc).__name__
+
+
+def _billed(response: Any) -> tuple[dict[str, float], bool]:
+    meta = getattr(response, "meta", None)
+    if meta is None:
+        return {}, False
+    if not hasattr(meta, "billed_units"):
+        return {}, True
+    return _read_units(meta.billed_units)
+
+
+def client_settings(client: Any) -> dict[str, Any]:
+    """What of the SDK client decides how many HTTP attempts one call can make, read from the
+    client that makes them."""
+    wrapper = client._client_wrapper.httpx_client
+    retries = wrapper.base_max_retries
+    return {
+        "max_retries": retries,
+        "retry_policy": "none"
+        if not retries
+        else "SDK: 408, 409, 429, 5xx and connection errors, with backoff",
+        "follow_redirects": wrapper.httpx_client.follow_redirects,
+    }
+
+
+def cohere_parameters() -> dict[str, Any]:
+    """What goes with every embedding request: recorded with the vector exactly as sent."""
+    return {
+        "output_dimension": DIMENSION,  # the API default is 2048
+        "embedding_types": ["float"],
+        "truncate": "NONE",  # a text that does not fit is an error, never silently cut
+    }
 
 
 def _check_boundary(boundary: ProviderDataBoundary) -> None:
@@ -252,9 +346,20 @@ class CohereEmbeddings:
         self.boundary = boundary
         self.index_model: str = config.embedding.index_model
         self.query_model: str = config.embedding.query_model
+        self.parameters = cohere_parameters()
         check_compatible(self.index_model, self.query_model)
 
+    @property
+    def sdk_settings(self) -> dict[str, Any]:
+        return client_settings(self._client)
+
     def embed(self, texts: Sequence[str], *, input_type: InputType) -> EmbeddingResponse:
+        with billing.provider_call("embed") as call:
+            return self._embed(call, texts, input_type)
+
+    def _embed(
+        self, call: billing.OpenCall, texts: Sequence[str], input_type: InputType
+    ) -> EmbeddingResponse:
         check_client(self._client)
         operations = {"search_document": EMBED_DOCUMENTS, "search_query": EMBED_QUERY}
         _check_boundary(self.boundary)
@@ -263,25 +368,26 @@ class CohereEmbeddings:
         self.boundary.check(texts, operations[input_type])  # before any request exists
         model = self.index_model if input_type == "search_document" else self.query_model
         response = None
+        call.send()
         try:
             response = self._client.embed(
                 model=model,
                 input_type=input_type,
                 texts=list(texts),
-                output_dimension=DIMENSION,  # the API default is 2048
-                embedding_types=["float"],
-                truncate="NONE",  # a text that does not fit is an error, never silently cut
+                **self.parameters,
             )
             vectors = response.embeddings.float_
         except Exception as exc:  # the SDK and the transport raise many types
+            _note_failure(call, exc, response)
             raise _failure(EmbeddingError, "embed", exc, response) from None
+        units = _note_answer(call, response)
         try:
             if vectors is None:
                 raise EmbeddingError("cohere embed returned no float vectors")
             check_vectors(vectors, len(texts))
         except EmbeddingError as exc:
             raise _failure(EmbeddingError, "embed", str(exc), response) from None
-        return EmbeddingResponse(vectors, model, input_type, _billed(response))
+        return EmbeddingResponse(vectors, model, input_type, units)
 
 
 class CohereReranker:
@@ -297,11 +403,22 @@ class CohereReranker:
         self.model: str = config.rerank.model
         self._max_tokens = config.rerank.max_tokens_per_doc
 
+    @property
+    def sdk_settings(self) -> dict[str, Any]:
+        return client_settings(self._client)
+
     def rerank(self, query: str, documents: Sequence[str], *, top_n: int) -> RerankResponse:
+        with billing.provider_call("rerank") as call:
+            return self._rerank(call, query, documents, top_n)
+
+    def _rerank(
+        self, call: billing.OpenCall, query: str, documents: Sequence[str], top_n: int
+    ) -> RerankResponse:
         check_client(self._client)
         _check_boundary(self.boundary)
         self.boundary.check(documents, RERANK, query=query)
         response = None
+        call.send()
         try:
             response = self._client.rerank(
                 model=self.model,
@@ -312,8 +429,9 @@ class CohereReranker:
             )
             items = [RerankItem(r.index, float(r.relevance_score)) for r in response.results]
         except Exception as exc:
+            _note_failure(call, exc, response)
             raise _failure(RerankError, "rerank", exc, response) from None
-        result = RerankResponse(items, self.model, _billed(response))
+        result = RerankResponse(items, self.model, _note_answer(call, response))
         try:
             check_rerank(result, len(documents), top_n)
         except RerankError as exc:
@@ -337,6 +455,11 @@ class SimulatedEmbeddings:
     index_model = "simulated-embed-pro"
     query_model = "simulated-embed-fast"
     boundary = None  # in process
+
+    @property
+    def parameters(self) -> dict[str, Any]:
+        # The features are words of the normalised text: another normaliser, other vectors.
+        return {"algorithm": "feature-hash-v1", "normalizer_version": NORMALIZER_VERSION}
 
     def embed(self, texts: Sequence[str], *, input_type: InputType) -> EmbeddingResponse:
         model = self.index_model if input_type == "search_document" else self.query_model
