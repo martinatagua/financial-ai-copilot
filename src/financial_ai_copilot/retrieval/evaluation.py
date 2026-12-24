@@ -19,8 +19,7 @@ import importlib
 import json
 import math
 import sys
-from collections.abc import Callable, Sequence
-from contextlib import suppress
+from collections.abc import Callable, Iterable, Sequence
 from datetime import date
 from pathlib import Path
 from types import ModuleType
@@ -301,14 +300,36 @@ def run_billing(strategies: dict[str, Any]) -> dict[str, Any]:
     )
 
 
-class _CaseCalls:
-    """Collects the provider calls of one case."""
+# The provider calls that one case of a strategy makes, each at most once: over the twelve cases of
+# DEV, 36 query embeddings and 12 rerankings at most.
+CALLS_OF = {
+    Strategy.LEXICAL: (),
+    Strategy.DENSE: ("embed",),
+    Strategy.HYBRID: ("embed",),
+    Strategy.RERANK: ("embed", "rerank"),
+}
 
-    def __init__(self, case_id: str, strategy: str, publish: Callable[[list], None]) -> None:
+
+class _CaseCalls:
+    """Collects the provider calls of one case. With ``fail_closed`` it also stops the evaluation:
+    a call that the strategy does not make, or makes again, is not sent, and a success whose bill
+    is not determined raises once it is recorded."""
+
+    def __init__(
+        self,
+        case_id: str,
+        strategy: str,
+        publish: Callable[[list], None],
+        *,
+        fail_closed: bool,
+    ) -> None:
         self._case, self._strategy, self._publish = case_id, strategy, publish
+        self._fail_closed = fail_closed
         self._calls: dict[int, billing.ProviderCall] = {}
 
     def __call__(self, call: billing.ProviderCall) -> None:
+        if self._fail_closed and call.status == billing.IN_FLIGHT:  # about to be sent
+            self._check_limit(call)  # raising here sends nothing
         self._calls[id(call)] = call
         try:
             self._publish(self.records())
@@ -316,6 +337,19 @@ class _CaseCalls:
             raise RetrievalStoreError(
                 f"the provider call could not be recorded ({type(exc).__name__})"
             ) from exc
+        if self._fail_closed and call.status == billing.SUCCEEDED and not call.billing_determined:
+            raise billing.UnknownBillingError(
+                f"{self._case} {self._strategy}: cohere {call.operation} answered without a "
+                "usable count of what it billed"
+            )
+
+    def _check_limit(self, call: billing.ProviderCall) -> None:
+        made = [c.operation for c in self._calls.values() if c.sent and c is not call]
+        if call.operation not in CALLS_OF[self._strategy] or call.operation in made:
+            raise billing.CallLimitError(
+                f"{self._case} {self._strategy}: a {call.operation} call beyond those of the "
+                "strategy was not sent"
+            )
 
     def records(self) -> list[dict[str, Any]]:
         return [
@@ -383,9 +417,14 @@ def evaluate_strategy(
     plan: TemporalPlan | None = None,
     on_case: Callable[[dict[str, Any]], None] = lambda _: None,
     on_calls: Callable[[list[dict[str, Any]]], None] = lambda _: None,
+    fail_closed: bool = True,
 ) -> dict[str, Any]:
-    """Every case of a set with the analyst that metrics.yaml fixes. An unfinished index aborts;
-    a provider or database failure marks its case ERROR and it stays in the denominators.
+    """Every case of a set with the analyst that metrics.yaml fixes. An unfinished index aborts.
+
+    With ``fail_closed``, the first provider or database failure, or the first success whose bill
+    is not determined, raises: no further call is sent and nothing is returned. Without it, the
+    frozen error policy applies to a provider or database failure: its case is ERROR, it stays in
+    the denominators and the next case runs.
 
     ``corpus_verified``: that ``corpus.verify_corpus`` found the frozen corpus and nothing else.
     Without it there is no official result.
@@ -417,7 +456,7 @@ def evaluate_strategy(
             ],
         }
         trace: dict[str, Any] = {}
-        calls = _CaseCalls(case.case_id, strategy.value, on_calls)
+        calls = _CaseCalls(case.case_id, strategy.value, on_calls, fail_closed=fail_closed)
         try:
             try:
                 with billing.observing(calls):
@@ -429,6 +468,8 @@ def evaluate_strategy(
                         temporal=temporal,
                     )
             except (ProviderError, psycopg.Error) as exc:
+                if fail_closed:
+                    raise  # the case is kept as ABORTED, below
                 relevant = sorted(
                     {_section(e) for e in case.expected_evidence if e.role == "RELEVANT"}
                 )
@@ -464,8 +505,13 @@ def evaluate_strategy(
                 **_billed_case(calls.records()),
                 **{k: trace[k] for k in ("provider_error", "vector_integrity") if k in trace},
             }
-            with suppress(psycopg.Error, RetrievalStoreError):  # must not hide why it stopped
+            try:
                 on_case(aborted)
+            except (psycopg.Error, RetrievalStoreError) as unsaved:  # must not hide why it stopped
+                exc.add_note(
+                    f"{case.case_id} {strategy.value}: the interrupted case could not be saved "
+                    f"({type(unsaved).__name__})"
+                )
             raise
         records.append(record)
         on_case(record)
@@ -561,6 +607,85 @@ def _validity_diagnostic(strategies: dict[str, Any]) -> list[str]:
     return lines
 
 
+def missing_strategies(report: dict[str, Any]) -> list[Strategy]:
+    """The strategies of the ablation that a report holds no results of."""
+    return [s for s in Strategy if s.label not in report["strategies"]]
+
+
+def is_simulated(report: dict[str, Any]) -> bool:
+    """Whether any strategy of a report ran over a simulated provider."""
+    return any(value["simulated_provider"] for value in report["strategies"].values())
+
+
+def _coverage(report: dict[str, Any]) -> list[str]:
+    """Which strategies ran and which did not, so that a partial run is not read as the whole."""
+
+    def named(strategies: Iterable[Strategy]) -> str:
+        return ", ".join(f"{s.label} `{s.value}`" for s in strategies) or "ninguna"
+
+    missing = missing_strategies(report)
+    pending = [s for s in missing if s.value in report.get("pending_strategies", [])]
+    ran = [s for s in Strategy if s not in missing]
+    lines = [""]
+    if missing:
+        lines.append(
+            f"**EJECUCIÓN PARCIAL**: {len(ran)} de {len(Strategy)} estrategias. No es la "
+            "ablación completa."
+        )
+    lines.append(f"Ejecutadas: {named(ran)}.")
+    if missing:
+        lines.append(
+            f"Solicitadas y pendientes: {named(pending)}. No solicitadas: "
+            f"{named(s for s in missing if s not in pending)}."
+        )
+    if is_simulated(report):
+        lines.append("Ejecución SIMULADA: no mide calidad.")
+    lines.append(
+        "El registro de cargos cubre `embed`, `evaluate-dev` y `compare-test`; `search` no está "
+        "en él y sus posibles costes no constan."
+    )
+    return lines
+
+
+def _cell(value: Any) -> str:
+    """Free text of an operator, kept inside one cell of a table."""
+    return "—" if value is None else " ".join(str(value).split()).replace("|", "\\|")
+
+
+def attempt_lines(history: dict[str, Any]) -> list[str]:
+    """The paid attempts of a set, so that a repeated evaluation is never read as the only one."""
+    name, attempts = history["set"].upper(), history["attempts"]
+    this = next((a for a in attempts if a["run_id"] == history["run_id"]), None)
+    lines = ["", f"## Intentos de pago de {name} registrados en esta base: {len(attempts)}", ""]
+    if this:
+        lines.append(
+            f"Esta ejecución es el intento {_cell(this['number'])}. Ejecución original: "
+            f"`{history['original_run_id']}`."
+        )
+        lines.append(
+            f"Repetición autorizada de `{this['repeat_of']}`. Justificación: "
+            f"{_cell(this['reason'])}."
+            if this["repeat_of"]
+            else "No es una repetición autorizada."
+        )
+    elif history["run_id"]:
+        lines.append("Esta ejecución no es uno de ellos.")
+    if len(attempts) > (1 if this else 0):
+        lines.append(f"**Hay otras ejecuciones de pago de {name} además de esta.**")
+    lines += [
+        "",
+        "| Intento | run_id | Estado | Repite | Justificación | Llamadas enviadas | "
+        "Sin facturación |",
+        "|---:|---|---|---|---|---:|---:|",
+    ]
+    for a in attempts:
+        lines.append(
+            f"| {_cell(a['number'])} | {a['run_id']} | {a['status']} | {_cell(a['repeat_of'])} | "
+            f"{_cell(a['reason'])} | {a['sent_calls']} | {a['unknown_billing']} |"
+        )
+    return lines
+
+
 def ablation_table(report: dict[str, Any]) -> str:
     """Markdown comparison of the strategies of one evaluation."""
     strategies = report["strategies"]
@@ -569,6 +694,7 @@ def ablation_table(report: dict[str, Any]) -> str:
         "",
         f"run_id `{report['run_id']}` · configuración `{report['config_sha256'][:12]}` · "
         f"benchmark {report['benchmark_version']} ({report['benchmark_status']})",
+        *_coverage(report),
         "",
         "| Estrategia | Recall@1 | Recall@3 | Recall@5 | nDCG@5 | Errores | p50 ms | p95 ms | "
         "Proveedor | Oficial |",
@@ -630,4 +756,6 @@ def ablation_table(report: dict[str, Any]) -> str:
         f"{', '.join(declared) or 'ninguno'}.",
     ]
     lines += _validity_diagnostic(strategies)
+    if history := report.get("attempt_history"):
+        lines += attempt_lines(history)
     return "\n".join(lines) + "\n"

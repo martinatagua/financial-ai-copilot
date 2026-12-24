@@ -10,8 +10,12 @@
     ... retrieval search --all-versions "plazo máximo para capital de trabajo"
     ... retrieval search --strategy rerank --allow-paid-api --allow-synthetic-data-egress "..."
     ... retrieval evaluate-dev
+    ... retrieval evaluate-dev --repeat-of <run_id> --reason "..." --allow-paid-api ...
+    ... retrieval reconcile                                            # lists, records nothing
+    ... retrieval reconcile --run <run_id> --listing <sha> --reason "..." --confirm
     ... retrieval calibrate-dev
     ... retrieval compare-test --allow-paid-api --allow-synthetic-data-egress
+    ... retrieval compare-test --repeat-of <run_id> --reason "..." --allow-paid-api ...
     ... retrieval report --set dev
     ... retrieval discard-embeddings --provider simulated              # inspects, deletes nothing
     ... retrieval discard-embeddings --provider simulated --confirm --plan <sha> --target <db>
@@ -33,8 +37,20 @@ The evaluation commands work only over the frozen synthetic corpus, and TEST add
 committed tree, a declared temporal plan and a previous DEV evaluation of the very same
 experiment. SYNTHETIC documents only: never use real credit files.
 
-Exit code: 0 correct, 1 invalid settings or benchmark, 2 database failure, 3 provider failure or
-unfinished index, 4 credentials or authorisation required.
+``evaluate-dev`` and ``compare-test`` stop at the first provider or database failure, and they
+and ``embed`` stop at the first success whose bill cannot be determined: the run ends FAILED and
+nothing more is sent.
+
+A call of unknown billing stays open until ``reconcile`` records that the operator checked the
+provider's usage; no amount is recorded and the billing stays unknown. While one is open, no paid
+evaluation sends anything and ``embed`` sends no new text. A paid evaluation after a previous paid
+one of the same set needs ``--repeat-of`` and ``--reason``. ``embed`` sends at most one batch: a
+corpus that needs more sends none. One paid operation runs at a time. ``search`` is outside all of
+this: its calls are not recorded before they are sent and cannot be reconciled here.
+
+Exit code: 0 correct, 1 invalid settings or benchmark, 2 database failure, 3 provider failure,
+open or undetermined bill, refused repetition or unfinished index, 4 credentials or authorisation
+required, also when some of the requested strategies could not run.
 """
 
 import argparse
@@ -54,10 +70,12 @@ from financial_ai_copilot.ingestion.catalog import ROOT, CatalogError
 from financial_ai_copilot.ingestion.store import pgvector_version
 from financial_ai_copilot.postgres_repository import DatabaseConfigError, conninfo_from_env
 from financial_ai_copilot.retrieval import (
+    billing,
     calibration,
     corpus,
     evaluation,
     fingerprint,
+    ledger,
     providers,
     store,
     vector_integrity,
@@ -82,6 +100,9 @@ from financial_ai_copilot.tools import AnalystContext
 ANALYST_VARIABLE = "FAC_ANALYST_ID"
 DEFAULT_OUTPUT = ROOT / "data" / "derived" / "v2_retrieval"
 PENDING = "PENDING_API_AUTHORIZATION"
+SEARCH_NOT_COVERED = (
+    "search no está en este registro: sus posibles costes no constan ni se concilian aquí."
+)
 
 
 def server_context() -> AnalystContext:
@@ -284,6 +305,7 @@ def _print_embed(report: store.EmbedReport, args) -> int:
         f"reutilizados, {report.calls} llamadas, unidades facturadas "
         f"{report.billed_units or 'no informadas'}"
     )
+    print(f"Solicitudes de embedding: {report.planned_calls} previstas, {report.calls} hechas.")
     if unknown:
         print(f"ATENCIÓN: {unknown} llamadas enviadas sin facturación informada (retrieval_runs).")
     if report.egress:
@@ -379,6 +401,54 @@ def _resend_unreconciled(config: RetrievalConfig, args) -> int:
     with _connect() as conn:
         report = store.embed_index(conn, config, embeddings, resend=confirmation)
     return _print_embed(report, args)
+
+
+def _reconcile(config: RetrievalConfig, args) -> int:
+    runs = tuple(str(run_id) for run_id in args.run)
+    if not runs:
+        if args.confirm or args.reason or args.listing:
+            raise ConfigError("--reason, --listing and --confirm go with --run")
+        with _connect() as conn:
+            found = store.open_charges(conn)
+        for run, calls in found:
+            print(
+                f"{run.run_id}: {ledger.kind(run)} {run.status}, {len(calls)} llamadas sin "
+                "conciliar"
+            )
+            for call in calls:
+                print(
+                    f"    {call.ref.partition(':')[2]} {call.record.get('status')} enviada (UTC) "
+                    f"{call.record.get('sent_at')}, facturación desconocida"
+                )
+        if found:
+            digest = ledger.listing_digest(found)
+            count = sum(len(calls) for _, calls in found)
+            print(f"Listado {digest}: {count} llamadas de {len(found)} ejecuciones.")
+            print(
+                "No se ha registrado nada. Tras comprobar el consumo en el proveedor: --run "
+                f"<run_id> --listing {digest} --reason '...' --confirm"
+            )
+            print(
+                "El programa no consulta el panel de Cohere: --confirm es la declaración del "
+                "operador."
+            )
+        else:
+            print("No hay llamadas sin conciliar de embed, evaluate-dev ni compare-test.")
+        print(SEARCH_NOT_COVERED)
+        return 0
+    if not (args.confirm and args.reason and args.reason.strip() and args.listing):
+        raise ConfigError(
+            "--run needs --listing, --reason and --confirm: the listing that was looked at, and "
+            "that the usage was checked in the provider"
+        )
+    with _connect() as conn:
+        done = store.reconcile(conn, runs, args.reason, _operator(), args.listing)
+    print(
+        f"run_id {done.run_id}: {len(done.calls)} llamadas conciliadas por {_operator()}. Su "
+        "facturación sigue siendo desconocida: no se ha anotado ningún importe."
+    )
+    print(SEARCH_NOT_COVERED)
+    return 0
 
 
 def _print_temporal(signal: TemporalSignal) -> None:
@@ -593,7 +663,7 @@ def _run_cases(
                 corpus_verified=checked.ok,
                 plan=plan,
                 on_case=evidence.case,
-                on_calls=evidence.calls,
+                on_calls=evidence.calls,  # the first failure stops the run, of DEV and TEST
             )
             for strategy, retriever in retrievers.items()
         },
@@ -606,6 +676,28 @@ def _run_cases(
     if _vectors(conn, config, retrievers) != experiment["identity"]["vectors"]:
         raise vector_integrity.EmbeddingIntegrityError("the vectors changed during the evaluation")
     return report
+
+
+def _paid_calls(retrievers: dict, cases: int) -> dict[str, int]:
+    """The most calls of a paid provider that an evaluation can send, by operation."""
+    planned: Counter = Counter()
+    for strategy, retriever in retrievers.items():
+        adapters = {"embed": retriever.embeddings, "rerank": retriever.reranker}
+        for operation in evaluation.CALLS_OF[strategy]:
+            if getattr(adapters[operation], "name", None) != "simulated":
+                planned[operation] += cases
+    return dict(planned)
+
+
+def _sent_models(retrievers: dict) -> dict[str, str]:
+    """Operation -> model that an evaluation sends it to: queries are embedded, not documents."""
+    models = {}
+    for retriever in retrievers.values():
+        if retriever.embeddings:
+            models["embed"] = retriever.embeddings.query_model
+        if retriever.reranker:
+            models["rerank"] = retriever.reranker.model
+    return models
 
 
 def _require_test_plan(plan: evaluation.TemporalPlan) -> None:
@@ -632,14 +724,19 @@ def _evaluate(
     *,
     gated: str | None = None,
     plan: evaluation.TemporalPlan | None = None,
+    repeat_of: str | None = None,
+    reason: str | None = None,
 ) -> int:
     """``gated``: the fingerprint that passed the gates of TEST. Nothing runs under another.
-    ``plan``: the one that passed them. It is read here only when none is given, once."""
+    ``plan``: the one that passed them. It is read here only when none is given, once.
+    Whether it pays is read from the providers of the retrievers, never told by the caller: a paid
+    evaluation is checked against the ledger. ``repeat_of``, ``reason``: what the operator said
+    about paying for this set again."""
     plan = plan or evaluation.load_temporal_plan()
     if name == "test":  # the plan that the cases will be searched with
         _require_test_plan(plan)
     cases = evaluation.load_cases(name)
-    with _connect() as conn:
+    with _connect() as conn, store.paid_lock(conn):
         manifest, checked, experiment = _preflight(conn, config, retrievers, plan)
         if gated is not None and experiment["digest"] != gated:
             raise ConfigError("the experiment changed after the gates of TEST: nothing was run")
@@ -651,10 +748,23 @@ def _evaluate(
             "fingerprint": experiment["digest"],
             "experiment": experiment,
         }
-        with store.recorded_run(conn, "EVALUATE", config.chunking.index_id, settings) as (
-            run_id,
-            outcome,
-        ):
+        earlier = ledger.history(conn)  # nobody else pays while the lock is held
+        single_use = None
+        if planned := _paid_calls(retrievers, len(cases)):  # checked before the first call
+            settings["models"] = _sent_models(retrievers)
+            settings["attempt"] = ledger.authorise_attempt(
+                earlier, name, planned, repeat_of, reason
+            ) | {"os_user": _operator()}
+            if repeat_of:  # consumed by the insert of the run, before anything is sent
+                single_use = ledger.repetition_run_id(repeat_of)
+        elif repeat_of or reason:
+            raise ledger.RepeatedEvaluationError(
+                "--repeat-of and --reason authorise paid calls and this evaluation makes none: "
+                "nothing was run"
+            )
+        with store.recorded_run(
+            conn, "EVALUATE", config.chunking.index_id, settings, run_id=single_use
+        ) as (run_id, outcome):
             try:
                 report = _run_cases(
                     conn,
@@ -681,6 +791,8 @@ def _evaluate(
                 raise
             outcome.clear()  # a finished run holds its report and nothing else
             outcome.update(report)
+    this = ledger.Run(run_id, "EVALUATE", "SUCCEEDED", settings, report)
+    report = _with_history(report, [*earlier, this], name)  # the stored report does not change
     path = _save(report, output)
     print(evaluation.ablation_table(report))
     if pending:
@@ -690,7 +802,20 @@ def _evaluate(
         )
     print(f"run_id {run_id}: huella {experiment['digest'][:12]}; detalle por caso en {path}")
     errors = sum(v["run"]["execution_error_count"] for v in report["strategies"].values())
-    return 3 if errors else 0
+    return 3 if errors else 4 if pending else 0
+
+
+def _with_history(report: dict, runs: list[ledger.Run], name: str) -> dict:
+    """The report with the paid attempts of its set on record, if there is any."""
+    history = ledger.attempt_history(runs, name, report["run_id"])
+    return report | {"attempt_history": history} if history else report
+
+
+def _repetition(args) -> dict[str, str | None]:
+    return {
+        "repeat_of": str(args.repeat_of) if args.repeat_of else None,
+        "reason": args.reason,
+    }
 
 
 def _evaluate_dev(config: RetrievalConfig, args) -> int:
@@ -706,7 +831,7 @@ def _evaluate_dev(config: RetrievalConfig, args) -> int:
         return 4
     for strategy, retriever in retrievers.items():
         retriever.check_ready(evaluation.benchmark_context(), strategy)
-    return _evaluate(config, "dev", retrievers, pending, args.output)
+    return _evaluate(config, "dev", retrievers, pending, args.output, **_repetition(args))
 
 
 def _qualifies_for_test(report: dict) -> bool:
@@ -762,7 +887,14 @@ def _compare_test(config: RetrievalConfig, args) -> int:
     for strategy, retriever in retrievers.items():  # before any TEST query is run
         retriever.check_ready(evaluation.benchmark_context(), strategy)
     return _evaluate(
-        config, "test", retrievers, [], args.output, gated=experiment["digest"], plan=plan
+        config,
+        "test",
+        retrievers,
+        [],
+        args.output,
+        gated=experiment["digest"],
+        plan=plan,
+        **_repetition(args),
     )
 
 
@@ -781,22 +913,56 @@ def _calibrate_dev(config: RetrievalConfig, args) -> int:
     return 0
 
 
+def _described(report: dict) -> str:
+    origin = "SIMULADA" if evaluation.is_simulated(report) else "REAL"
+    return f"{origin} y {'PARCIAL' if evaluation.missing_strategies(report) else 'COMPLETA'}"
+
+
 def _report(config: RetrievalConfig, args) -> int:
     with _connect() as conn:
         conn.read_only = True
         if not store._exists(conn, "retrieval_runs"):
             raise store.IndexNotReadyError("there are no runs")
-        row = conn.execute(
+        rows = conn.execute(
             "SELECT outcome FROM v2_ingestion.retrieval_runs WHERE run_type = 'EVALUATE' "
             "AND status = 'SUCCEEDED' AND config ->> 'set' = %s "
-            "AND (%s::uuid IS NULL OR run_id = %s::uuid) ORDER BY started_at DESC LIMIT 1",
+            "AND (%s::uuid IS NULL OR run_id = %s::uuid) ORDER BY started_at DESC",
             (args.set, args.run_id, args.run_id),
-        ).fetchone()
-    if row is None:
-        print(f"No hay evaluaciones de {args.set}.", file=sys.stderr)
+        ).fetchall()
+        history = ledger.history(conn)
+    if not rows:
+        of_run = f" con run_id {args.run_id}" if args.run_id else ""
+        print(f"No hay evaluaciones terminadas de {args.set}{of_run}.", file=sys.stderr)
+        if attempts := ledger.attempt_history(history, args.set):
+            for line in evaluation.attempt_lines(attempts):
+                print(line, file=sys.stderr)
         return 3
-    path = _save(row[0], args.output)
-    print(evaluation.ablation_table(row[0]))
+    reports = [report for (report,) in rows]  # the latest first
+    # A real run before a simulated one, then a complete one before a partial one, then the last
+    # paid attempt, then the latest: the attempt number does not depend on any clock.
+    attempts = ledger.attempt_history(history, args.set).get("attempts", [])
+    number = {a["run_id"]: a["number"] or 0 for a in attempts}
+    chosen = min(
+        reports,
+        key=lambda r: (
+            evaluation.is_simulated(r),
+            bool(evaluation.missing_strategies(r)),
+            -number.get(r["run_id"], 0),
+        ),
+    )
+    print(f"run_id {chosen['run_id']}: ejecución {_described(chosen)}.")
+    if evaluation.is_simulated(chosen):
+        print(
+            "Es una simulación: no mide calidad."
+            if args.run_id
+            else f"Solo hay resultados simulados de {args.set}: no miden calidad."
+        )
+    if newer := reports[: reports.index(chosen)]:
+        listed = ", ".join(f"{r['run_id']} ({_described(r)})" for r in newer)
+        print(f"Aviso: hay ejecuciones más recientes que no se eligen (--run-id): {listed}.")
+    chosen = _with_history(chosen, history, args.set)
+    path = _save(chosen, args.output)
+    print(evaluation.ablation_table(chosen))
     print(f"Informe: {path.with_suffix('.md')}")
     return 0
 
@@ -811,6 +977,15 @@ class _Parser(argparse.ArgumentParser):
         if not re.fullmatch(safe, message):
             message = "argumentos no válidos (no se repiten: pueden contener la consulta); --help"
         super().error(message)
+
+
+def _add_repetition(command: argparse.ArgumentParser, label: str) -> None:
+    command.add_argument(
+        "--repeat-of",
+        type=uuid.UUID,
+        help=f"the last paid {label} run: authorise paying for another",
+    )
+    command.add_argument("--reason", help="with --repeat-of: why it is paid for again")
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -870,11 +1045,20 @@ def _parser() -> argparse.ArgumentParser:
     dev = command("evaluate-dev", _evaluate_dev, provider=True, paid=True, output=True)
     dev.set_defaults(max_retries=0)
     dev.add_argument("--strategies", default=",".join(s.value for s in Strategy))
+    _add_repetition(dev, "DEV")
+    charges = command("reconcile", _reconcile)
+    charges.add_argument("--run", type=uuid.UUID, action="append", default=[])
+    charges.add_argument("--listing", help="with --run: the SHA-256 that the listing showed")
+    charges.add_argument("--reason", help="with --run: what was checked and found")
+    charges.add_argument(
+        "--confirm", action="store_true", help="with --run: the provider's usage was checked"
+    )
     calibrate = command("calibrate-dev", _calibrate_dev)
     calibrate.add_argument("--output", type=Path, default=DEFAULT_OUTPUT / "dev-calibration.json")
     # No --config and no --provider: TEST uses the preselected values and the real models.
     compare = command("compare-test", _compare_test, config=False, paid=True, output=True)
     compare.set_defaults(max_retries=0)
+    _add_repetition(compare, "TEST")
     report = command("report", _report, output=True)
     report.add_argument("--set", choices=("dev", "test"), default="dev")
     report.add_argument("--run-id", type=uuid.UUID)
@@ -888,10 +1072,43 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _earlier_errors(failure: BaseException) -> list[str]:
+    """What else went wrong with a failure: what it was raised while handling, the first cause
+    last, and what could not be saved or closed. Only classes of errors that may carry settings."""
+    links, seen = [], set()
+    link: BaseException | None = failure
+    while link is not None and id(link) not in seen:
+        seen.add(id(link))
+        links.append(link)
+        link = link.__cause__ or (None if link.__suppress_context__ else link.__context__)
+    lines = []
+    for position, link in enumerate(links[1:], 2):
+        said = (
+            f": {link}"
+            if isinstance(link, (providers.ProviderError, store.RetrievalStoreError))
+            else ""
+        )
+        label = "Causa inicial" if position == len(links) else "Error anterior"
+        lines.append(f"{label}: {type(link).__name__}{said}")
+    for link in links:
+        lines += [f"Además: {note}" for note in getattr(link, "__notes__", [])]
+    return lines
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     try:
         return args.handler(load_config(args.config), args)
+    except Exception as exc:
+        code = _exit_code(exc)  # prints the failure itself, or raises what it does not know
+        for line in _earlier_errors(exc):
+            print(line, file=sys.stderr)
+        return code
+
+
+def _exit_code(failure: Exception) -> int:
+    try:
+        raise failure
     except AuthorizationRequiredError as exc:  # credential, spending or data egress
         print(str(exc), file=sys.stderr)
         return 4
@@ -932,6 +1149,18 @@ def main(argv: list[str] | None = None) -> int:
         return 3
     except store.DiscardRefusedError as exc:
         print(f"Descarte rechazado: {exc}", file=sys.stderr)
+        return 3
+    except ledger.ReconcileRefusedError as exc:
+        print(f"Conciliación rechazada: {exc}", file=sys.stderr)
+        return 3
+    except (
+        billing.UnknownBillingError,
+        billing.CallLimitError,
+        ledger.UnreconciledChargesError,
+        ledger.RepeatedEvaluationError,
+        store.PaidOperationInProgressError,
+    ) as exc:
+        print(f"Detenido sin enviar nada más: {exc}", file=sys.stderr)
         return 3
     except (providers.ProviderError, store.IndexNotReadyError) as exc:
         print(f"No se pudo completar la búsqueda o la indexación: {exc}", file=sys.stderr)

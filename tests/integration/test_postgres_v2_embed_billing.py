@@ -11,7 +11,6 @@ import os
 import signal
 import subprocess
 import sys
-import time
 import uuid
 from dataclasses import replace
 from pathlib import Path
@@ -23,16 +22,19 @@ import pytest
 import pg_regulatory_support as support
 from financial_ai_copilot.ingestion import store as ingestion_store
 from financial_ai_copilot.retrieval import __main__ as cli
-from financial_ai_copilot.retrieval import evaluation, providers, store
+from financial_ai_copilot.retrieval import billing, evaluation, ledger, providers, store
 from financial_ai_copilot.retrieval import vector_integrity as integrity
 from financial_ai_copilot.retrieval.config import ConfigError
 from financial_ai_copilot.retrieval.search import Retriever, Strategy
 from pg_isolation import clear_working_settings, verify_isolated_server
 from v2_retrieval_support import (
     CohereDouble,
+    advisory_locks,
     cohere_embeddings,
     config,
     reset_database,
+    wait_for_no_advisory_locks,
+    wait_until,
 )
 
 CONNINFO = support.database_url()
@@ -169,6 +171,7 @@ def _raise(exception: BaseException):
 
 
 def _embed(double: Double, **options) -> store.EmbedReport:
+    options.setdefault("max_calls", None)  # these tests are about several batches
     with _connect() as conn:
         provider = cohere_embeddings(double.client(), SMALL)
         return store.embed_index(conn, SMALL, provider, **options)
@@ -189,6 +192,16 @@ def _confirmation(plan: store.ResendPlan, *selection: str) -> store.ResendConfir
 
 def _resend(double: Double, confirmation: store.ResendConfirmation | None = None):
     return _embed(double, resend=confirmation or _confirmation(_plan()))
+
+
+def _reconcile_open() -> None:
+    """What the operator does after looking at the provider's usage: nothing new is embedded while
+    a charge is open."""
+    with _connect() as conn:
+        if found := store.open_charges(conn):
+            runs = tuple(run.run_id for run, _ in found)
+            listing = ledger.listing_digest(found)
+            store.reconcile(conn, runs, "synthetic: usage checked", "tester", listing)
 
 
 def _calls(run_id: str) -> list[dict]:
@@ -292,22 +305,24 @@ def test_a_simulated_embed_records_no_provider_call(unembedded):
     ],
     ids=["absent", "meta-null", "units-null", "empty", "string", "text-value", "negative"],
 )
-def test_a_success_without_readable_units_is_unknown_and_its_vectors_are_kept(
+def test_a_success_without_readable_units_stops_embed_and_its_vectors_are_kept(
     unembedded, meta, unreadable
 ):
     double = Double()
     double.at[("embed", 2)] = _meta(meta)
 
-    report = _embed(double)
+    with pytest.raises(billing.UnknownBillingError):
+        _embed(double)
 
     status, _, outcome, _ = _last_run()
     second = outcome["provider_calls"][1]
-    assert status == "SUCCEEDED" and report.created == 50
+    assert status == "FAILED" and outcome["error"] == "UnknownBillingError"
+    assert len(double.requests) == 2 and _vectors() == 40  # the third batch is never sent
     assert (second["status"], second["responded"]) == ("SUCCEEDED", True)
     assert second["batch_state"] == "STORED"
     assert (second["billing_reported"], second["billed_units"]) == (False, {})
     assert second["units_unreadable"] is unreadable
-    assert outcome["billing"] == _figures(2, 1, tokens=14)
+    assert outcome["billing"] == _figures(1, 1, tokens=7)
 
 
 # --------------------------------------------------------------------------- C to F
@@ -352,6 +367,7 @@ def test_a_failed_batch_is_recorded_and_is_not_sent_again_unasked(
 
     resent = _resend(again)
     assert (resent.created, resent.missing) == (20, 10)  # the reviewed batch and nothing else
+    _reconcile_open()  # the first attempt of the resent batch is still of unknown billing
     assert _embed(again).created == 10 and len(again.requests) == 2 and _vectors() == 50
     assert _calls(run_id) == [first, second]  # the history is not rewritten
 
@@ -399,6 +415,7 @@ def test_a_killed_embed_leaves_the_batch_in_flight_and_does_not_send_it_again(un
     )
 
     assert done.returncode == -signal.SIGKILL, done.stderr
+    wait_for_no_advisory_locks(CONNINFO)  # or the next embed finds the lock of the dead one
     status, settings, outcome, run_id = _last_run()
     first, second = outcome["provider_calls"]
     assert status == "RUNNING"
@@ -503,7 +520,7 @@ def test_an_update_of_no_row_stops_the_call_before_it_leaves(unembedded, stateme
     with _connect() as conn:
         provider = Sabotaged(cohere_embeddings(double.client(), SMALL), statement)
         with pytest.raises(store.ProgressNotSavedError, match="0 rows updated"):
-            store.embed_index(conn, SMALL, provider)
+            store.embed_index(conn, SMALL, provider, max_calls=None)
 
     assert double.requests == [] and _vectors() == 0
 
@@ -966,6 +983,7 @@ OTHER = CONFIG.model_copy(
 
 
 def _run_embed(settings, double: Double, **options) -> store.EmbedReport:
+    options.setdefault("max_calls", None)
     with _connect() as conn:
         provider = cohere_embeddings(double.client(), settings)
         return store.embed_index(conn, settings, provider, **options)
@@ -1050,6 +1068,7 @@ def test_a_partial_resend_does_not_release_the_texts_it_did_not_send(unembedded,
         _run_embed(OTHER, nobody, resend=_confirmation(after))
     # The texts that are only of the other chunking were never blocked.
     rest = Double()
+    _reconcile_open()  # a failed first attempt is still open, resent texts or not
     assert _run_embed(OTHER, rest).created == 7 and len(_sent_texts(rest)) == 7
 
     # D: the first configuration again. The three are not sent without a confirmed plan.
@@ -1374,6 +1393,7 @@ def test_a_process_that_dies_before_writing_the_vectors_leaves_the_bill(unembedd
     _, errors = child.communicate(timeout=120)
 
     assert child.returncode == -signal.SIGKILL, errors
+    wait_for_no_advisory_locks(CONNINFO)
     status, _, outcome, _ = _last_run()
     [call] = outcome["provider_calls"]
     assert status == "RUNNING" and _vectors() == 0
@@ -1409,6 +1429,7 @@ def test_the_authorisation_is_committed_before_anything_is_sent(unembedded):
     _, errors = child.communicate(timeout=120)
 
     assert child.returncode == -signal.SIGKILL, errors
+    wait_for_no_advisory_locks(CONNINFO)
     status, _, outcome, _ = _last_run()
     assert status == "RUNNING" and "provider_calls" not in outcome
     assert outcome["resend_authorization"]["plan_sha256"] == confirmation.plan_sha256
@@ -1423,7 +1444,7 @@ def test_the_authorisation_is_committed_before_anything_is_sent(unembedded):
 # --------------------------------------------------------------------------- M2: one at a time
 
 _HOLDS_THE_LOCK = """
-import sys, time
+import sys
 from pathlib import Path
 
 import test_postgres_v2_embed_billing as tests
@@ -1433,8 +1454,7 @@ ready, go = Path(sys.argv[1]), Path(sys.argv[2])
 
 def wait(response):
     ready.touch()
-    while not go.exists():
-        time.sleep(0.05)
+    tests.wait_until(go.exists, "the test to let this process go on", 120)
 
 
 double = tests.Double()
@@ -1443,18 +1463,8 @@ print(tests._embed(double).created, len(double.requests))
 """
 
 
-def _until(condition) -> None:
-    deadline = time.monotonic() + 60
-    while not condition():
-        assert time.monotonic() < deadline, "timed out"
-        time.sleep(0.05)
-
-
 def _advisory_locks() -> int:
-    return _all(
-        "SELECT count(*) FROM pg_locks l JOIN pg_database d ON d.oid = l.database "
-        "WHERE l.locktype = 'advisory' AND d.datname = current_database()"
-    )[0][0]
+    return advisory_locks(CONNINFO)
 
 
 @pytest.fixture
@@ -1462,12 +1472,13 @@ def holder(unembedded, tmp_path):
     """Another process in the middle of an embed of the same model."""
     ready, go = tmp_path / "ready", tmp_path / "go"
     child = _child(_HOLDS_THE_LOCK, str(ready), str(go))
-    _until(lambda: ready.exists() or child.poll() is not None)
+    wait_until(lambda: ready.exists() or child.poll() is not None, "the holder of the lock")
     assert ready.exists(), child.communicate()[1]
     yield child, go
     if child.poll() is None:
         child.kill()
-        child.communicate()
+        child.communicate(timeout=60)
+    wait_for_no_advisory_locks(CONNINFO)  # nothing of this process is left to the next test
 
 
 def test_a_second_process_is_refused_at_once_and_calls_nobody(holder):
@@ -1481,7 +1492,8 @@ def test_a_second_process_is_refused_at_once_and_calls_nobody(holder):
     go.touch()
     output, errors = child.communicate(timeout=120)
     assert child.returncode == 0 and output.split() == ["50", "3"], errors
-    assert _advisory_locks() == 0 and _embed(double).reused == 50
+    wait_for_no_advisory_locks(CONNINFO)
+    assert _embed(double).reused == 50
 
 
 def test_the_lock_is_of_one_provider_and_model(holder):
@@ -1493,12 +1505,12 @@ def test_the_lock_is_of_one_provider_and_model(holder):
 
 def test_the_server_releases_the_lock_of_a_process_that_dies(holder):
     child, _ = holder
-    assert _advisory_locks() == 1
+    assert _advisory_locks() == 2
 
     child.kill()
     child.communicate(timeout=60)
 
-    _until(lambda: _advisory_locks() == 0)
+    wait_for_no_advisory_locks(CONNINFO)
     with pytest.raises(store.UnreconciledCallsError):  # not "in progress": the lock is free
         _embed(Double())
 
@@ -1515,7 +1527,7 @@ def test_the_lock_is_released_while_the_connection_stays_open(unembedded, failur
         conn.execute("SELECT pg_advisory_lock(12345)")  # another lock of the same session
         provider = cohere_embeddings(double.client(), SMALL)
         try:
-            store.embed_index(conn, SMALL, provider)
+            store.embed_index(conn, SMALL, provider, max_calls=None)
         except (providers.ProviderError, KeyboardInterrupt):
             assert failure
         assert _advisory_locks() == 1  # only the other one
@@ -1525,7 +1537,8 @@ def test_the_lock_is_released_while_the_connection_stays_open(unembedded, failur
 def test_without_the_connection_of_the_lock_nothing_more_is_sent(unembedded, moment):
     double = Double()
     with _connect() as conn:
-        lose = f"SELECT pg_terminate_backend({conn.info.backend_pid})"
+        # With a timeout, the server answers once the session is gone.
+        lose = f"SELECT pg_terminate_backend({conn.info.backend_pid}, 10000)"
         provider = cohere_embeddings(double.client(), SMALL)
         if moment == "during-a-call":
             double.at[("embed", 1)] = lambda response: _execute(lose)
@@ -1533,17 +1546,17 @@ def test_without_the_connection_of_the_lock_nothing_more_is_sent(unembedded, mom
             provider = Sabotaged(provider, lose)
 
         with pytest.raises(psycopg.OperationalError):
-            store.embed_index(conn, SMALL, provider)
+            store.embed_index(conn, SMALL, provider, max_calls=None)
 
     assert len(double.requests) == (1 if moment == "during-a-call" else 0)
-    _until(lambda: _advisory_locks() == 0)
+    wait_for_no_advisory_locks(CONNINFO)
 
 
 def test_embed_needs_a_connection_that_commits_as_it_goes(unembedded):
     double = Double()
     refused = pytest.raises(store.RetrievalStoreError, match="autocommit")
     with psycopg.connect(CONNINFO) as conn, refused:
-        store.embed_index(conn, SMALL, cohere_embeddings(double.client(), SMALL))
+        store.embed_index(conn, SMALL, cohere_embeddings(double.client(), SMALL), max_calls=None)
 
     assert double.requests == []
 

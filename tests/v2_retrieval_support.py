@@ -7,6 +7,8 @@ adapters are exercised without network or credentials.
 import hashlib
 import json
 import threading
+import time
+from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -284,3 +286,34 @@ class CohereDouble:
             httpx_client=httpx.Client(transport=httpx.MockTransport(self.handle)),
             max_retries=0,
         )
+
+
+# Another process or a server backend does not act at once: wait for what can be observed, with a
+# limit, never for an amount of time.
+
+
+def wait_until(condition: Callable[[], object], what: str, timeout: float = 60.0) -> None:
+    deadline = time.monotonic() + timeout
+    while not condition():
+        assert time.monotonic() < deadline, f"timed out after {timeout:.0f} s waiting for {what}"
+        time.sleep(0.05)
+
+
+def advisory_locks(conninfo: str) -> int:
+    with psycopg.connect(conninfo, autocommit=True) as conn:
+        return conn.execute(
+            "SELECT count(*) FROM pg_locks l JOIN pg_database d ON d.oid = l.database "
+            "WHERE l.locktype = 'advisory' AND d.datname = current_database()"
+        ).fetchone()[0]
+
+
+def wait_for_no_advisory_locks(conninfo: str) -> None:
+    """The server releases the locks of a dead session when it notices, not when it dies."""
+    wait_until(lambda: advisory_locks(conninfo) == 0, "the locks of a session that ended")
+
+
+def terminate_backend(conninfo: str, pid: int) -> None:
+    """Ends another session, and returns once the server has seen it gone."""
+    with psycopg.connect(conninfo, autocommit=True) as conn:
+        assert conn.execute("SELECT pg_terminate_backend(%s, 10000)", (pid,)).fetchone()[0]
+    wait_for_no_advisory_locks(conninfo)

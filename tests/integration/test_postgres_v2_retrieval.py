@@ -755,7 +755,7 @@ def test_the_commands_run_with_simulated_providers(vector, command_line, tmp_pat
 def test_without_a_key_dev_runs_the_lexical_strategy_and_says_what_is_pending(
     command_line, tmp_path, capsys
 ):
-    assert cli.main(["evaluate-dev", "--output", str(tmp_path)]) == 0
+    assert cli.main(["evaluate-dev", "--output", str(tmp_path)]) == 4
 
     printed = capsys.readouterr().out
     assert "PENDING_API_AUTHORIZATION: sin ejecutar dense, hybrid, rerank" in printed
@@ -772,7 +772,7 @@ def test_one_plan_is_read_for_the_fingerprint_and_for_the_run(command_line, tmp_
 
     monkeypatch.setattr(evaluation, "load_temporal_plan", load)
 
-    assert cli.main(["evaluate-dev", "--output", str(tmp_path)]) == 0
+    assert cli.main(["evaluate-dev", "--output", str(tmp_path)]) == 4
 
     [report] = [json.loads(p.read_text("utf-8")) for p in tmp_path.glob("dev-*.json")]
     assert len(reads) == 1
@@ -793,7 +793,7 @@ def test_dev_checks_the_index_as_the_analyst_it_evaluates_with(command_line, tmp
 
     monkeypatch.setattr(Retriever, "check_ready", check_ready)
 
-    assert cli.main(["evaluate-dev", "--output", str(tmp_path)]) == 0
+    assert cli.main(["evaluate-dev", "--output", str(tmp_path)]) == 4
     assert checked == ["ANL-DEMO-001"]
 
 

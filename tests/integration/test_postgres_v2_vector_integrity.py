@@ -22,7 +22,7 @@ import pytest
 import pg_regulatory_support as support
 from financial_ai_copilot.ingestion import store as ingestion_store
 from financial_ai_copilot.retrieval import __main__ as cli
-from financial_ai_copilot.retrieval import evaluation, providers, search, store
+from financial_ai_copilot.retrieval import billing, evaluation, providers, search, store
 from financial_ai_copilot.retrieval import vector_integrity as integrity
 from financial_ai_copilot.retrieval.config import DIMENSION, ChunkingConfig, ConfigError
 from financial_ai_copilot.retrieval.search import Retriever, Strategy
@@ -38,7 +38,9 @@ from v2_retrieval_support import (
     cohere_reranker,
     config,
     reset_database,
+    terminate_backend,
     two_file_root,
+    wait_for_no_advisory_locks,
 )
 
 CONNINFO = support.database_url()
@@ -1454,44 +1456,76 @@ def test_m2_a_finished_run_holds_its_report_and_nothing_else(paid, tmp_path):
 
     status, settings, outcome = _last_run("EVALUATE")
     [saved] = tmp_path.glob("*.json")
-    assert status == "SUCCEEDED" and outcome == json.loads(saved.read_text(encoding="utf-8"))
+    report = json.loads(saved.read_text(encoding="utf-8"))
+    history = report.pop("attempt_history")  # audit metadata of the file, never stored
+    assert status == "SUCCEEDED" and outcome == report
+    [(run_id,)] = _all(
+        "SELECT run_id::text FROM v2_ingestion.retrieval_runs WHERE run_type = 'EVALUATE'"
+    )
+    assert outcome["run_id"] == run_id and settings["attempt"]["number"] == 1
+    assert len(paid.requests) == 48  # 36 query embeddings and 12 rerankings
+    assert history == {
+        "set": "dev",
+        "run_id": run_id,
+        "original_run_id": run_id,
+        "attempts": [
+            {
+                "run_id": run_id,
+                "number": 1,
+                "status": "SUCCEEDED",
+                "repeat_of": None,
+                "reason": None,
+                "sent_calls": 48,
+                "unknown_billing": 0,
+            }
+        ],
+    }
+    # The history only follows the results in the readable report: nothing before it changes.
+    assert saved.with_suffix(".md").read_text(encoding="utf-8") == (
+        evaluation.ablation_table(report) + "\n".join(evaluation.attempt_lines(history)) + "\n"
+    )
     assert not {"evidence_only", "cases", "open_calls", "unverified_report"} & set(outcome)
     with _connect() as conn:
         cli._check_test_gates(conn, settings["experiment"] | {"working_tree": {"clean": True}})
 
 
-def test_m2_a_call_without_a_reported_bill_is_unknown_and_never_estimated(paid, tmp_path):
-    def fail():
-        return httpx.Response(500, json={"message": "synthetic failure"})
+def _provider_fails():
+    return httpx.Response(500, json={"message": "synthetic failure"})
 
-    def interrupt():
-        raise KeyboardInterrupt
 
-    paid.at[("rerank", 1)] = fail  # the provider fails: an ERROR case
-    paid.at[("rerank", 2)] = interrupt  # nobody knows what became of this call
+def _interrupted():
+    raise KeyboardInterrupt
 
-    with pytest.raises(KeyboardInterrupt):
+
+@pytest.mark.parametrize(
+    "action, raised, state, errors",
+    [
+        (_provider_fails, providers.RerankError, "FAILED", 1),
+        (_interrupted, KeyboardInterrupt, "INTERRUPTED", 0),  # nobody knows what became of it
+    ],
+    ids=["provider-error", "interrupt"],
+)
+def test_m2_a_call_without_a_reported_bill_is_unknown_and_never_estimated(
+    paid, tmp_path, action, raised, state, errors
+):
+    paid.at[("rerank", 1)] = action
+
+    with pytest.raises(raised):
         _paid_evaluation(paid, tmp_path, Strategy.RERANK)
 
     status, _, outcome = _last_run("EVALUATE")
-    failed, interrupted = outcome["cases"]
-    assert status == "FAILED" and outcome["error"] == "KeyboardInterrupt"
-    assert (failed["execution_status"], interrupted["execution_status"]) == ("ERROR", "ABORTED")
-    assert failed["provider_error"]["billing_known"] is False
-    for case, state in ((failed, "FAILED"), (interrupted, "INTERRUPTED")):
-        embed, rerank = case["provider_calls"]
-        assert (embed["status"], embed["billing_reported"]) == ("SUCCEEDED", True)
-        assert (rerank["status"], rerank["sent"], rerank["billing_reported"]) == (
-            state,
-            True,
-            False,
-        )
-        assert case["billed_units"] == {"embed": TOKENS["embed"]}
+    [case] = outcome["cases"]  # the first one stops the run
+    assert status == "FAILED" and outcome["error"] == raised.__name__
+    assert case["execution_status"] == "ABORTED" and len(paid.requests) == 2
+    embed, rerank = case["provider_calls"]
+    assert (embed["status"], embed["billing_reported"]) == ("SUCCEEDED", True)
+    assert (rerank["status"], rerank["sent"], rerank["billing_reported"]) == (state, True, False)
+    assert case["billed_units"] == {"embed": TOKENS["embed"]}
     assert outcome["billing"] == {
-        "calls_with_reported_billing": 2,
-        "calls_with_unknown_billing": 2,
-        "provider_errors": 1,
-        "billed_units": {"embed": {"input_tokens": 14}},  # no rerank figure at all
+        "calls_with_reported_billing": 1,
+        "calls_with_unknown_billing": 1,
+        "provider_errors": errors,
+        "billed_units": {"embed": {"input_tokens": 7}},  # no rerank figure at all
     }
 
 
@@ -1507,7 +1541,7 @@ def test_m2_what_was_saved_outlasts_the_connection_of_the_evaluation(paid, tmp_p
 
     def lose_the_connection():
         seen.append(_last_run("EVALUATE"))  # committed: another session reads it
-        _execute("SELECT pg_terminate_backend(%s)", opened[-1].info.backend_pid)
+        terminate_backend(CONNINFO, opened[-1].info.backend_pid)
 
     monkeypatch.setattr(cli, "_connect", remember)
     paid.at[("embed", 3)] = lose_the_connection
@@ -1554,6 +1588,7 @@ def test_m2_a_killed_process_leaves_the_call_in_flight_with_nothing_known(paid, 
     )
 
     assert done.returncode == 9, done.stderr
+    wait_for_no_advisory_locks(CONNINFO)  # the next test must not find those of the dead session
     status, _, outcome = _last_run("EVALUATE")
     [call] = outcome["open_calls"]
     assert status == "RUNNING" and len(outcome["cases"]) == 2
@@ -1577,10 +1612,10 @@ class Unbilled(Billed):
         return httpx.Response(response.status_code, json=body)
 
 
-def test_m2_successes_without_units_stay_unknown_up_to_the_final_report(
+def test_m2_a_success_without_units_stops_the_evaluation_and_stays_unknown(
     paid, tmp_path, monkeypatch
 ):
-    """The case of the audit: 24 successful calls and no billed units were reported as zero."""
+    """The case of the audit: successful calls and no billed units were reported as zero."""
     double = Unbilled()
     saved: list[dict] = []
     save = store.save_progress
@@ -1591,14 +1626,14 @@ def test_m2_successes_without_units_stay_unknown_up_to_the_final_report(
 
     monkeypatch.setattr(store, "save_progress", keep)
 
-    assert _paid_evaluation(double, tmp_path, Strategy.RERANK) == 0
+    with pytest.raises(billing.UnknownBillingError):
+        _paid_evaluation(double, tmp_path, Strategy.RERANK)
 
     status, _, outcome = _last_run("EVALUATE")
-    expected = NO_CALLS | {"calls_with_unknown_billing": 24}
-    assert len(double.requests) == 24 and status == "SUCCEEDED"
+    expected = NO_CALLS | {"calls_with_unknown_billing": 1}
+    assert len(double.requests) == 1 and status == "FAILED"
     assert outcome["billing"] == saved[-1] == expected
-    strategy = outcome["strategies"][Strategy.RERANK.label]
-    assert {name: strategy[name] for name in NO_CALLS} == expected
+    assert "strategies" not in outcome and not list(tmp_path.iterdir())
 
 
 # --------------------------------------------------------------------------- L1

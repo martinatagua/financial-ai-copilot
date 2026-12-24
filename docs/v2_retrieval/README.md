@@ -71,7 +71,13 @@ $R resend-unreconciled
 $R resend-unreconciled --confirm --plan <sha256> --target <host:puerto/base> $P
 $R search --strategy rerank $P "..."
 $R evaluate-dev $P
+# Repetir un DEV ya pagado exige nombrar el último y decir por qué (§11).
+$R evaluate-dev --repeat-of <run_id> --reason "..." $P
+# Llamadas sin facturación determinada (§11): listar (solo lee) y conciliar tras mirar el panel.
+$R reconcile
+$R reconcile --run <run_id> --listing <sha256> --reason "..." --confirm
 $R compare-test $P                         # TEST, las cuatro estrategias
+$R compare-test --repeat-of <run_id> --reason "..." $P      # repetir un TEST ya pagado
 $R report --set test
 ```
 
@@ -81,7 +87,7 @@ $R report --set test
 * Cada `build`, `embed`, búsqueda y evaluación queda en `retrieval_runs` con un `run_id`.
 * La normalización v2 cambia el `index_id`: tras actualizar hay que volver a ejecutar `build`. Las unidades del índice anterior quedan sin uso. Los embeddings se identifican por el texto y el modelo, así que se reutilizan solo si el texto es idéntico.
 * En `CURRENT`, una consulta sobre otro momento de la política, o con una fecha que puede serlo, no recibe políticas, y tampoco con un `--as-of` que no cubra lo que nombra (§9): repítela con la fecha que pide, con `--all-versions` o, si la fecha solo describe datos, `--dates-are-data`.
-* Códigos de salida: 0 correcto, 1 configuración, benchmark o corpus, 2 base de datos, 3 proveedor, índice incompleto, vectores que no superan la verificación, lotes de `embed` sin conciliar, otro `embed` en marcha o un reenvío rechazado (§11) o contenido rechazado por la frontera de datos, 4 falta autorización o credencial.
+* Códigos de salida: 0 correcto, 1 configuración, benchmark o corpus, 2 base de datos, 3 proveedor, índice incompleto, vectores que no superan la verificación, lotes de `embed` sin conciliar, un cargo sin conciliar, facturación desconocida, más de un lote de corpus, una evaluación ya pagada sin autorizar, otra operación de pago en marcha, o un reenvío o una conciliación rechazados (§11) o contenido rechazado por la frontera de datos, 4 falta autorización o credencial, también si `evaluate-dev` ejecutó solo parte de las estrategias solicitadas.
 
 ## 3. Migraciones
 
@@ -285,7 +291,9 @@ El catálogo por defecto es `docs/v2_ingestion/source_catalog.json`. Si se ingie
 
 `evaluate-dev`, `calibrate-dev` y `compare-test` exigen que el índice sea **exactamente** el corpus congelado. Se vuelve a convertir y trocear desde los archivos del manifiesto y se compara con lo guardado: documentos ausentes o adicionales, versión, hash de fuente y de contenido, elementos, estado de ingesta, vigencia y demás metadatos, unidades, secciones, términos y enlaces a elementos; y que el analista del benchmark tenga asignado el expediente. Cualquier diferencia detiene la evaluación, y se comprueba otra vez al terminar. Esto afecta **solo a la evaluación**: la búsqueda del producto admite cualquier documento ingerido. No se recalculan los vectores.
 
-Antes se verifica que el manifiesto está `FROZEN` y que sus hashes coinciden. La regla de profundidad, la media macro y la política de errores son las funciones de `evals/v2/scripts`. Un caso con error cuenta en el denominador, el resultado deja de ser oficial y **p50 y p95 quedan sin valor** (`NOT_EVALUABLE`). Las unidades ya facturadas y los errores de proveedor se conservan.
+Antes se verifica que el manifiesto está `FROZEN` y que sus hashes coinciden. La regla de profundidad, la media macro y la política de errores son las funciones de `evals/v2/scripts`.
+
+**Una evaluación se detiene al primer fallo.** En `evaluate-dev` y en `compare-test`, el primer error del proveedor o de la base de datos, o el primer éxito cuya facturación no se puede determinar (§11), deja la ejecución `FAILED`, no envía nada más y termina con código distinto de cero: no hay informe ni casos `ERROR`, solo la evidencia parcial. Tampoco se envía una llamada que la estrategia no haga, o que repita, en un caso: como mucho 36 embeddings de consulta y 12 rerank en DEV, y 150 y 50 en TEST. Las preguntas, etiquetas, métricas y criterios del benchmark no cambian. La política congelada de casos con error (`LOWER_BOUND`) sigue en `evaluation.evaluate_strategy`, pero la CLI ya no produce un informe con casos `ERROR`: seguir habría seguido pagando.
 
 ### Fechas de los casos
 
@@ -381,6 +389,8 @@ Cada evaluación guarda una huella: configuración completa, `index_id`, version
 
 No admite otra configuración ni proveedor. Es una ayuda, no una garantía: otra base de datos no conserva ese historial.
 
+Además, como `evaluate-dev`, no envía nada con un cargo abierto, ni repite un TEST ya pagado sin autorización, ni corre a la vez que otra operación de pago (§11).
+
 Estas puertas son de la CLI. `evaluation.evaluate_strategy` es un componente interno, sin API pública: llamarlo desde Python no pasa por ellas.
 
 ### Varias políticas: M-e y M-f
@@ -454,7 +464,7 @@ Es evidencia, no un resultado: `report` y las puertas de TEST solo leen ejecucio
 
 | Cifra | Cuenta |
 |---|---|
-| `calls_with_reported_billing` | Llamadas enviadas cuyo proveedor informó unidades |
+| `calls_with_reported_billing` | Llamadas enviadas cuyo proveedor informó las unidades que determinan el consumo: `input_tokens` en `embed`; `search_units` o `input_tokens` en `rerank`. Un cero informado cuenta aquí |
 | `calls_with_unknown_billing` | Llamadas enviadas sin ese dato: con éxito, con error, interrumpidas o en curso |
 | `provider_errors` | Llamadas enviadas que terminaron en error (`FAILED`), con o sin unidades |
 | `billed_units` | Suma de las unidades informadas, por operación. No se estima nada: sin dato no hay cero |
@@ -471,8 +481,12 @@ Es evidencia, no un resultado: `report` y las puertas de TEST solo leen ejecucio
 * Una cifra cuenta llamadas lógicas, no intentos HTTP. `embed`, `evaluate-dev` y `compare-test` fijan `max_retries=0` en el SDK, así que coinciden. `search` conserva 2 reintentos: ante 500, 429 o un fallo de conexión una llamada puede ser hasta 3 intentos, y nada aquí dice cuáles cobra el proveedor.
 * Cada registro lleva además `sent_at` y `answered_at` (UTC), `response_id` (el identificador que devolvió el proveedor; `null` si no dio ninguno) y `units_unreadable` (informó algo que no es un recuento de unidades: la facturación queda desconocida). Sirven para conciliar con el panel del proveedor.
 * Las búsquedas sueltas (`search`) guardan su propio recuento, como antes; no usan este registro.
+* **Facturación desconocida en un éxito.** `evaluate-dev` se detiene en esa llamada. `embed` guarda primero los vectores de ese lote, que ya están pagados, y se detiene sin enviar el siguiente; la ejecución queda `FAILED` con código 3. Un `embed` posterior no los vuelve a enviar y también termina con código 3, hasta que se concilie (abajo).
+* El límite de 48 llamadas es por ejecución. Repetir un DEV pagado exige autorizarlo (abajo).
 
 ### Facturación de `embed`
+
+El embedding del corpus hace como mucho **una** llamada externa: si los textos pendientes necesitan más lotes que eso, no envía ninguno (`outcome.request_plan` guarda lotes previstos y máximo). El reenvío queda limitado por los lotes de su plan confirmado.
 
 `embed` usa el mismo registro y las mismas cifras. Hay una entrada por lote en `outcome.provider_calls`, con su número, los hashes de sus textos (nunca los textos) y `batch_state`:
 
@@ -488,6 +502,41 @@ Es evidencia, no un resultado: `report` y las puertas de TEST solo leen ejecucio
 * `save_progress` exige actualizar exactamente la fila `RUNNING`; `finish_run` también, así que una ejecución cerrada no cambia de estado.
 * Los vectores de una respuesta no se pueden recuperar después: no se guardan antes del `INSERT` y el adaptador no tiene forma de pedir una respuesta anterior. Regenerarlos es enviar otra vez.
 * Los proveedores simulados no registran llamadas.
+
+### Cargos abiertos y conciliación
+
+Una llamada enviada sin facturación determinada queda **abierta**, acabara como acabara. Se deduce de `retrieval_runs`; no hay tabla ni estado nuevo. El registro cubre `embed`, `evaluate-dev` y `compare-test`. **`search` no está en él**: no registra la llamada antes de enviarla, no se puede conciliar aquí y sus posibles costes no constan, así que esto no es una protección global del gasto.
+
+| Comando | Se detiene, antes de enviar nada, si |
+|---|---|
+| `evaluate-dev` y `compare-test` con llamadas de pago | hay cualquier llamada abierta de `embed`, DEV o TEST |
+| `embed` con textos que enviar | lo mismo |
+| `embed` sin nada que enviar | hay vectores **guardados** por una llamada abierta del mismo proveedor y modelo |
+| reenvío confirmado | hay alguna llamada abierta que no sea de un lote no guardado del mismo proveedor y modelo (esos son los que confirma el plan) |
+
+Así, después de reenviar un lote fallido, el intento original sigue abierto y el `embed` que completa el resto pide conciliarlo antes.
+
+`reconcile` lista las llamadas abiertas, con el tipo de cada ejecución (`EMBED`, `DEV` o `TEST`). `reconcile --run <run_id> --listing <sha256> --reason "..." --confirm` registra una ejecución nueva (`run_type` `EMBED`, `config.operation` `RECONCILE`) con usuario del sistema y de la base, destino, motivo y las referencias exactas de las llamadas cubiertas. **No anota importes**: la facturación sigue siendo desconocida en todas las cifras y la ejecución original no cambia. Una llamada posterior de esa ejecución queda abierta. Solo cuenta una conciliación `SUCCEEDED`. `--confirm` es la declaración del operador de que miró el consumo en el proveedor; el programa no consulta el panel de Cohere ni puede comprobarlo.
+
+**Se concilia lo que se miró, o nada.** El listado termina con un SHA-256 de todas las llamadas abiertas (ejecución, tipo y estado; referencia, operación, estado y hora de cada llamada). La confirmación lo exige en `--listing` y lo recalcula con el bloqueo de pago tomado: si entre tanto apareció, cambió o desapareció cualquier llamada abierta, no se escribe nada y hay que volver a listar y a mirar el consumo. El SHA-256 queda en la conciliación.
+
+**Una operación de pago a la vez.** `embed` con un proveedor externo, las evaluaciones y `reconcile` comparten un bloqueo consultivo por base, tomado desde la comprobación hasta el cierre de la ejecución. El segundo se rechaza sin enviar nada.
+
+### Repetir una evaluación
+
+Si ya existe un DEV (o un TEST) que envió alguna llamada, otro de pago del mismo conjunto no envía nada sin `--repeat-of <último run_id>` y `--reason`. El rechazo dice cuántas llamadas podrían producirse. La autorización queda en `config.attempt` de la ejecución nueva antes de la primera llamada y **se gasta al registrarse**, aunque esa ejecución no llegue a enviar: la siguiente tiene que nombrarla a ella. No salta un cargo abierto. No hay reanudación: se vuelven a enviar, y a pagar, todas las llamadas. Con `--repeat-of` o `--reason` en una evaluación sin llamadas de pago no se ejecuta nada.
+
+**Un solo uso sin depender del reloj.** La ejecución que consume la autorización de repetir `X` se escribe con un `run_id` derivado de `X` (UUID v5): la clave primaria de `retrieval_runs` impide una segunda, con cualquier fecha, desde cualquier sesión y tras reiniciar. «La última» es la del mayor número de intento, no la de fecha más reciente. Si el proceso muere entre escribirla y el primer envío, la autorización sigue consumida. La primera ejecución de pago de un conjunto no tiene esta clave: la protege el bloqueo.
+
+**Historial de intentos.** El informe de una evaluación y `report` añaden los intentos de pago del conjunto registrados en esa base: ejecución original, número de intento, qué repite cada uno y por qué, estado, llamadas enviadas y llamadas sin facturación, también los fallidos y los posteriores. Se derivan de `retrieval_runs` al escribir los archivos; el resultado guardado no cambia. Si solo hay intentos fallidos, `report` los lista y termina con código 3.
+
+### Ejecuciones parciales y simuladas
+
+El informe enumera las estrategias ejecutadas, las solicitadas y pendientes y las no solicitadas, dice «EJECUCIÓN PARCIAL» si faltan y «SIMULADA» si alguna usó un proveedor simulado. `report` elige, por este orden: una ejecución real antes que una simulada, completa antes que parcial, la de mayor número de intento de pago y la más reciente. Avisa de las más recientes que no elige y de que solo hay simulaciones. `--run-id` muestra exactamente esa, o nada si no es una evaluación terminada.
+
+### Errores secundarios y cierres que fallan
+
+Si además de la causa falla guardar el caso o cerrar la ejecución, la CLI muestra la causa y los demás fallos. De un error de base de datos solo la clase. Si un `embed` o una evaluación **no se puede cerrar**, muestra además `run_id`, tipo, llamadas enviadas, modelos, última respuesta registrada, llamadas sin facturación, el estado que quedó en la base (o que no se pudo leer) y que pueden haberse cobrado. La ejecución no es un éxito, no se repite sola y, si envió algo, repetirla exige `--repeat-of`.
 
 ### Lotes sin conciliar
 
@@ -518,7 +567,7 @@ En el plan, cada texto de un lote bloqueado lleva un estado:
 
 ### Un `embed` a la vez
 
-`embed` y el reenvío toman sin esperar un bloqueo consultivo de sesión por proveedor y modelo (no por índice: los vectores se comparten entre índices). El segundo proceso se rechaza antes de llamar a nadie. El bloqueo va en la misma conexión que guarda el progreso: si se pierde, no se puede guardar ni, por tanto, enviar otro lote. PostgreSQL lo libera al cerrarse la sesión. `embed_index` exige una conexión `autocommit`.
+`embed` y el reenvío toman sin esperar un bloqueo consultivo de sesión por proveedor y modelo (no por índice: los vectores se comparten entre índices) y, si el proveedor es externo, además el de operaciones de pago. El segundo proceso se rechaza antes de llamar a nadie. El bloqueo va en la misma conexión que guarda el progreso: si se pierde, no se puede guardar ni, por tanto, enviar otro lote. PostgreSQL lo libera al cerrarse la sesión. `embed_index` exige una conexión `autocommit`.
 
 Cada búsqueda guarda en `retrieval_runs`: identificador de la solicitud (`request_id`, el `run_id`), SHA-256 y longitud de la consulta, analista, expedientes permitidos, estrategia, filtros, contexto temporal, versiones de política buscadas y excluidas, candidatos, resultados por sección con sus referencias, ranking completo, modelos, dimensión, latencia por etapa, unidades facturadas y clase del error. Nunca credenciales.
 

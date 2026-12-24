@@ -532,7 +532,9 @@ def test_embed_in_several_batches_sends_every_unit_once(pgvector, canonical):
     double = CohereDouble()
 
     with _connect() as conn:
-        report = store.embed_index(conn, small, cohere_embeddings(double.client(), small))
+        report = store.embed_index(
+            conn, small, cohere_embeddings(double.client(), small), max_calls=None
+        )
 
     assert report.calls == len(double.requests) > 1
     assert sorted(_sent(double)) == sorted(set(_units().values()))

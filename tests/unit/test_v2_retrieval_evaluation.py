@@ -248,8 +248,8 @@ def test_a_failed_case_keeps_the_units_already_billed():
     cases = evaluation.load_cases("dev")
     retriever = FakeRetriever(failing=cases[0].user_query)
 
-    result = evaluation.evaluate_strategy(
-        retriever, Strategy.RERANK, "dev", cases, corpus_verified=True
+    result = evaluation.evaluate_strategy(  # the frozen error policy: TEST
+        retriever, Strategy.RERANK, "dev", cases, corpus_verified=True, fail_closed=False
     )
 
     assert result["billed_units"] == {"embed": {"input_tokens": 5}}
@@ -385,7 +385,12 @@ class FailingRetriever(AssessingRetriever):
 def evaluated(cases, *failing: str) -> dict:
     queries = [c.user_query for c in cases if c.case_id in failing]
     return evaluation.evaluate_strategy(
-        FailingRetriever(queries), Strategy.LEXICAL, "dev", cases, corpus_verified=True
+        FailingRetriever(queries),
+        Strategy.LEXICAL,
+        "dev",
+        cases,
+        corpus_verified=True,
+        fail_closed=False,  # the frozen error policy: TEST
     )
 
 
@@ -585,6 +590,7 @@ def test_the_run_takes_the_plan_it_is_given(gate, monkeypatch, tmp_path):
 
     monkeypatch.setattr(evaluation, "load_temporal_plan", read_again)
     monkeypatch.setattr(cli, "_connect", nullcontext)
+    monkeypatch.setattr(store, "paid_lock", nullcontext)
     monkeypatch.setattr(cli, "_preflight", preflight)
 
     with pytest.raises(ReachedError):

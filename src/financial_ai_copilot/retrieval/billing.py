@@ -2,8 +2,9 @@
 
 An external adapter opens a record when it is asked for a call and marks it sent just before it
 hands the request to the SDK. Whoever observes the calls keeps those records and derives every
-figure, partial or final, with ``totals``. Nothing is estimated: without units reported by the
-provider, the bill of a sent call is unknown. In-process (simulated) providers make no call.
+figure, partial or final, with ``totals``. Nothing is estimated: without the units that say what
+the operation consumed, the bill of a sent call is unknown, and a zero that the provider reports
+is a known bill. In-process (simulated) providers make no call.
 
 A record counts one logical call of the program, not the HTTP attempts the SDK made for it.
 """
@@ -25,6 +26,18 @@ REFUSED, IN_FLIGHT, SUCCEEDED, FAILED, INTERRUPTED = (
     "INTERRUPTED",
 )
 
+# The units that say what an operation consumed: one of them is enough. Cohere describes Rerank as
+# billed by search in one page and by token in another, so either count determines it.
+DETERMINING_UNITS = {"embed": ("input_tokens",), "rerank": ("search_units", "input_tokens")}
+
+
+class UnknownBillingError(RuntimeError):
+    """A call succeeded and what it consumed cannot be determined: nothing more may be sent."""
+
+
+class CallLimitError(RuntimeError):
+    """A call beyond those that the work in progress makes. It was not sent."""
+
 
 @dataclass
 class ProviderCall:
@@ -42,8 +55,12 @@ class ProviderCall:
     response_id: str | None = None  # as the provider gave it: never made up
     units_unreadable: bool = False  # it reported something that is not a count of units
 
+    @property
+    def billing_determined(self) -> bool:
+        return any(unit in self.billed_units for unit in DETERMINING_UNITS[self.operation])
+
     def record(self) -> dict[str, Any]:
-        return {**asdict(self), "billing_reported": bool(self.billed_units)}
+        return {**asdict(self), "billing_reported": self.billing_determined}
 
 
 Observer = Callable[[ProviderCall], None]

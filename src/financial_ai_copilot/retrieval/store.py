@@ -14,7 +14,7 @@ later attempt names the batches it repeats, and releases nothing by naming them.
 import uuid
 from collections import Counter
 from collections.abc import Iterator
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from importlib import resources
@@ -27,7 +27,12 @@ from psycopg.types.json import Jsonb
 from financial_ai_copilot.ingestion import store as ingestion_store
 from financial_ai_copilot.ingestion.catalog import sha256_bytes
 from financial_ai_copilot.ingestion.model import ELEMENT_FIELDS, Element, content_sha256
-from financial_ai_copilot.retrieval import NORMALIZER_VERSION, SERIALIZER_VERSION, billing
+from financial_ai_copilot.retrieval import (
+    NORMALIZER_VERSION,
+    SERIALIZER_VERSION,
+    billing,
+    ledger,
+)
 from financial_ai_copilot.retrieval.boundary import (
     EgressDeniedError,
     EgressNotAuthorizedError,
@@ -107,14 +112,25 @@ def apply_migrations(conn: psycopg.Connection) -> dict[str, str]:
 
 
 def start_run(
-    conn: psycopg.Connection, run_type: str, index_id: str | None, config: dict[str, Any]
+    conn: psycopg.Connection,
+    run_type: str,
+    index_id: str | None,
+    config: dict[str, Any],
+    run_id: str | None = None,
 ) -> str:
-    run_id = str(uuid.uuid4())
-    conn.execute(
-        f"INSERT INTO {SCHEMA}.retrieval_runs (run_id, run_type, status, index_id, config) "
-        "VALUES (%s, %s, 'RUNNING', %s, %s)",
-        (run_id, run_type, index_id, Jsonb(config)),
-    )
+    """``run_id``: only for the run that consumes an authorisation to repeat. The primary key
+    refuses a second one."""
+    run_id = run_id or str(uuid.uuid4())
+    try:
+        conn.execute(
+            f"INSERT INTO {SCHEMA}.retrieval_runs (run_id, run_type, status, index_id, config) "
+            "VALUES (%s, %s, 'RUNNING', %s, %s)",
+            (run_id, run_type, index_id, Jsonb(config)),
+        )
+    except psycopg.errors.UniqueViolation as exc:
+        raise ledger.RepeatedEvaluationError(
+            f"this authorisation was already consumed by run {run_id}: nothing was sent"
+        ) from exc
     return run_id
 
 
@@ -133,22 +149,68 @@ def finish_run(conn: psycopg.Connection, run_id: str, status: str, outcome: dict
 
 @contextmanager
 def recorded_run(
-    conn: psycopg.Connection, run_type: str, index_id: str | None, config: dict[str, Any]
+    conn: psycopg.Connection,
+    run_type: str,
+    index_id: str | None,
+    config: dict[str, Any],
+    run_id: str | None = None,
 ) -> Iterator[tuple[str, dict[str, Any]]]:
     """A run that ends SUCCEEDED, or FAILED with the class of the error. ``outcome`` is filled
     by the caller and stored in both cases."""
-    run_id = start_run(conn, run_type, index_id, config)
+    run_id = start_run(conn, run_type, index_id, config, run_id)
     outcome: dict[str, Any] = {}
+
+    def unclosed_run(failure: BaseException) -> None:
+        if note := _closing_diagnosis(conn, run_id, run_type, config, outcome):
+            failure.add_note(note)
+
     try:
         yield run_id, outcome
     except BaseException as exc:
+        closed = False
         if not conn.closed:
             try:
                 finish_run(conn, run_id, "FAILED", {**outcome, "error": type(exc).__name__})
+                closed = True
             except ProgressNotSavedError as unclosed:  # must not hide why the run failed
                 exc.add_note(str(unclosed))
+            except psycopg.Error as unclosed:  # its class only: its text may carry settings
+                exc.add_note(f"run {run_id} could not be closed ({type(unclosed).__name__})")
+        else:
+            exc.add_note(
+                f"run {run_id} could not be closed: there is no connection. It stays RUNNING and "
+                "this error is not persisted"
+            )
+        if not closed:
+            unclosed_run(exc)
         raise
-    finish_run(conn, run_id, "SUCCEEDED", outcome)
+    try:
+        finish_run(conn, run_id, "SUCCEEDED", outcome)
+    except BaseException as unclosed:
+        unclosed_run(unclosed)
+        raise
+
+
+def _closing_diagnosis(
+    conn: psycopg.Connection,
+    run_id: str,
+    run_type: str,
+    config: dict[str, Any],
+    outcome: dict[str, Any],
+) -> str | None:
+    """Of an embed or an evaluation: from what the database holds, or from what this process holds
+    if it cannot be read."""
+    if run_type not in ("EMBED", "EVALUATE") or "operation" in config:
+        return None
+    status = None
+    if not conn.closed:
+        with suppress(psycopg.Error):
+            if row := conn.execute(
+                f"SELECT status, outcome FROM {SCHEMA}.retrieval_runs WHERE run_id = %s", (run_id,)
+            ).fetchone():
+                status, outcome = row
+    run = ledger.Run(run_id, run_type, status or "RUNNING", config, outcome)
+    return ledger.closing_diagnosis(run, status)
 
 
 # --------------------------------------------------------------------------- units
@@ -332,6 +394,7 @@ class EmbedReport:
     billing: dict[str, Any] = field(default_factory=dict)  # ``billing.totals`` of the calls
     missing: int = 0  # units still without a vector: only after a resend
     egress: dict[str, Any] | None = None  # the decision of the data boundary, if external
+    planned_calls: int = 0  # batches this run set out to send
 
 
 @dataclass(frozen=True)
@@ -356,6 +419,9 @@ def _sealed_row(
     return vector_literal(values), digest
 
 
+# The most calls of an external provider that one embed of the corpus makes.
+MAX_CORPUS_CALLS = 1
+
 _EMBEDDABLE = f"""
     SELECT DISTINCT ON (u.content_sha256) u.content_sha256, u.content,
            (SELECT e.embedding_space FROM {SCHEMA}.retrieval_embeddings e
@@ -374,13 +440,20 @@ def embed_index(
     provider: EmbeddingProvider,
     *,
     resend: ResendConfirmation | None = None,
+    max_calls: int | None = MAX_CORPUS_CALLS,
 ) -> EmbedReport:
     """Embeddings the index lacks for the provider's index model. Each answered batch is kept.
     What is already stored is verified first: nothing invalid is reused or replaced.
 
     Every call of an external provider is recorded in the run, saved before it is sent and when it
     ends. Texts of a batch that was sent and not stored are sent again only with ``resend``, which
-    sends the texts of the confirmed plan and no other."""
+    sends the texts of the confirmed plan and no other.
+
+    An external provider is called by one paid operation at a time. Without ``resend`` it is not
+    called while any charge of the ledger is open, nor more than ``max_calls`` times: a corpus that
+    needs more batches than that sends none. A resend is bounded by the batches of its confirmed
+    plan and speaks only of those of this model that were not stored: any other open charge stops
+    it. Stored vectors of unknown billing stop an embed even with nothing to send."""
     index_id = config.chunking.index_id
     space = check_compatible(provider.index_model, provider.query_model)
     if not conn.autocommit or conn.info.transaction_status != psycopg.pq.TransactionStatus.IDLE:
@@ -409,8 +482,10 @@ def embed_index(
             )
         # Not "operation": that key marks a run that writes no vectors (vector_integrity).
         settings["resend_plan_sha256"] = resend.plan_sha256
+    external = provider.name != "simulated"  # anything else is taken to be paid
     with (
         _embed_lock(conn, identity),
+        paid_lock(conn) if external else nullcontext(),
         recorded_run(conn, "EMBED", index_id, settings) as (run_id, outcome),
     ):
         report = EmbedReport(run_id, provider.index_model)
@@ -433,6 +508,16 @@ def embed_index(
         report.reused = len(rows) - len(pending)
         outcome.update(model=report.model, dimension=DIMENSION, input_type="search_document")
         size = config.embedding.batch_size
+        open_now = open_charges(conn) if external else []
+        beyond = _beyond_resend(open_now, provider.name, provider.index_model)
+        # Stored with vectors by this model, and no one knows what they cost.
+        charged = [
+            (run, calls)
+            for run, calls in beyond
+            if run.run_type == "EMBED"
+            and (run.config.get("provider"), run.config.get("model"))
+            == (provider.name, provider.index_model)
+        ]
         if resend is None:
             waiting = {sha for sha, _ in pending}
             listed_batches = blocked_batches(conn, identity, waiting)
@@ -445,8 +530,22 @@ def embed_index(
                     f"texts still pending were already sent and are not stored: {listed}. Nothing "
                     "was sent. Inspect them with resend-unreconciled and check the provider's usage"
                 )
+            ledger.require_reconciled(open_now if pending else charged)
             batches = [(pending[s : s + size], []) for s in range(0, len(pending), size)]
+            if external:
+                outcome["request_plan"] = {
+                    "batch_size": size,
+                    "pending_texts": len(pending),
+                    "planned_calls": len(batches),
+                    "max_calls": max_calls,
+                }
+                if max_calls is not None and len(batches) > max_calls:
+                    raise billing.CallLimitError(
+                        f"{len(pending)} texts in batches of {size} need {len(batches)} embed "
+                        f"calls and at most {max_calls} is authorised: nothing was sent"
+                    )
         else:  # exactly the texts of the confirmed plan, batch by batch
+            ledger.require_reconciled(beyond)
             plan = _authorize_resend(conn, config, identity, resend, run_id, outcome)
             contents = {sha: content for sha, content, _ in rows}
             batches, taken = [], set()
@@ -459,6 +558,7 @@ def embed_index(
                     ]
                     batches.append(([(sha, contents[sha]) for sha in shas], repeats))
             pending = [item for batch, _ in batches for item in batch]
+        report.planned_calls = len(batches)
         cleared = None
         if boundary := provider.boundary:
             # The whole index is decided before the first call: no batch goes out of a mixed one.
@@ -553,6 +653,12 @@ def embed_index(
                 outcome.update(created=report.created)
                 raise
             report.created += len(batch)
+            if recorded and not entry["billing_reported"]:
+                # The vectors are stored, so they are not paid again. No other batch is sent.
+                raise billing.UnknownBillingError(
+                    f"run {run_id}: cohere embed answered batch {report.calls} without a usable "
+                    "count of what it billed. Its vectors are stored"
+                )
         report.billing = billing.totals(sent)
         outcome.update(
             created=report.created,
@@ -587,6 +693,10 @@ class ResendRefusedError(RetrievalStoreError):
 
 class EmbedInProgressError(RetrievalStoreError):
     """Another process is embedding for the same provider and model. Nothing was sent."""
+
+
+class PaidOperationInProgressError(RetrievalStoreError):
+    """Another process is embedding, evaluating or reconciling. Nothing was sent."""
 
 
 class DiscardRefusedError(RetrievalStoreError):
@@ -736,7 +846,7 @@ def _batch_state(call: billing.ProviderCall) -> str:
         return NOT_SENT
     if call.status == billing.IN_FLIGHT:
         return IN_FLIGHT
-    return BILLING_KNOWN_NOT_STORED if call.billed_units else BILLING_UNKNOWN_NOT_STORED
+    return BILLING_KNOWN_NOT_STORED if call.billing_determined else BILLING_UNKNOWN_NOT_STORED
 
 
 # What a text of a blocked batch is now, in a resend plan. All but the first stay blocked.
@@ -943,20 +1053,136 @@ def _authorize_resend(
 
 
 @contextmanager
-def _embed_lock(conn: psycopg.Connection, identity: EmbeddingIdentity) -> Iterator[None]:
-    """One embed per provider and model in a database, without waiting. A session lock on the
-    connection that saves the progress: if it is lost, nothing more can be saved or sent. The
-    server releases it when the session ends."""
-    key = f"fac-embed/1|{identity.provider}|{identity.model}"
+def _session_lock(conn: psycopg.Connection, key: str) -> Iterator[bool]:
+    """A session lock, without waiting: False if another session holds it. The server releases it
+    when the session ends."""
     if not conn.execute("SELECT pg_try_advisory_lock(hashtextextended(%s, 0))", (key,)).fetchone()[
         0
     ]:
-        raise EmbedInProgressError(
-            f"another embed of {identity.provider} {identity.model} is running: nothing was sent"
-        )
+        yield False
+        return
     try:
-        yield
+        yield True
     finally:
         if not conn.closed:
             with suppress(psycopg.Error):  # the session releases it in any case
                 conn.execute("SELECT pg_advisory_unlock(hashtextextended(%s, 0))", (key,))
+
+
+def _embed_key(provider: str, model: str) -> str:
+    return f"fac-embed/1|{provider}|{model}"
+
+
+@contextmanager
+def _embed_lock(conn: psycopg.Connection, identity: EmbeddingIdentity) -> Iterator[None]:
+    """One embed per provider and model in a database, without waiting. A session lock on the
+    connection that saves the progress: if it is lost, nothing more can be saved or sent. The
+    server releases it when the session ends."""
+    with _session_lock(conn, _embed_key(identity.provider, identity.model)) as held:
+        if not held:
+            raise EmbedInProgressError(
+                f"another embed of {identity.provider} {identity.model} is running: nothing was "
+                "sent"
+            )
+        yield
+
+
+@contextmanager
+def paid_lock(conn: psycopg.Connection) -> Iterator[None]:
+    """One paid operation per database, without waiting: an embed of an external provider, an
+    evaluation or a reconciliation, held from the check of what earlier runs left open until its
+    run is closed. ``search`` does not take it."""
+    with _session_lock(conn, "fac-paid-calls/1") as held:
+        if not held:
+            raise PaidOperationInProgressError(
+                "another paid operation (embed, evaluation or reconciliation) is running: nothing "
+                "was sent"
+            )
+        yield
+
+
+@dataclass(frozen=True)
+class Reconciliation:
+    run_id: str
+    calls: tuple[str, ...]  # references of the calls it covers
+
+
+def open_charges(conn: psycopg.Connection) -> list[tuple[ledger.Run, list[ledger.Call]]]:
+    """The embed, DEV and TEST runs with sent calls of unknown billing that no one has
+    reconciled."""
+    require_schema(conn)
+    runs = ledger.history(conn)
+    return ledger.unreconciled(runs, ledger.chargeable(runs))
+
+
+def _beyond_resend(
+    found: list[tuple[ledger.Run, list[ledger.Call]]], provider: str, model: str
+) -> list[tuple[ledger.Run, list[ledger.Call]]]:
+    """The open charges that the confirmation of a resend does not speak of: all but the batches
+    of this model that were sent and not stored."""
+    kept = []
+    for run, calls in found:
+        mine = run.run_type == "EMBED" and (
+            run.config.get("provider"),
+            run.config.get("model"),
+        ) == (provider, model)
+        if rest := [c for c in calls if not mine or c.record.get("batch_state") == STORED]:
+            kept.append((run, rest))
+    return kept
+
+
+def reconcile(
+    conn: psycopg.Connection, run_ids: tuple[str, ...], reason: str, operator: str, listing: str
+) -> Reconciliation:
+    """Records that the operator checked the provider's usage for the unreconciled calls of these
+    runs, in a run of its own. No run is rewritten, no amount is recorded and the billing of those
+    calls stays unknown. Nothing can be sending meanwhile: the paid lock is held, and the calls
+    are read under it. ``listing``: the ``ledger.listing_digest`` of what the operator looked at.
+    If the open calls are no longer exactly those, nothing is written."""
+    require_schema(conn)
+    if not reason.strip() or not run_ids:
+        raise ledger.ReconcileRefusedError("a reconciliation names its runs and says why")
+    with paid_lock(conn):
+        current = open_charges(conn)
+        if ledger.listing_digest(current) != listing:
+            raise ledger.ReconcileRefusedError(
+                "the calls left open are not exactly those of that listing: list them again and "
+                "check the provider's usage for what it shows now. Nothing was recorded"
+            )
+        found = {run.run_id: (run, calls) for run, calls in current}
+        if unknown := sorted(set(run_ids) - set(found)):
+            raise ledger.ReconcileRefusedError(
+                f"no unreconciled calls in: {', '.join(unknown)}. Nothing was recorded"
+            )
+        chosen = [found[run_id] for run_id in dict.fromkeys(run_ids)]
+        settings = {
+            "operation": ledger.RECONCILE,
+            "reason": reason.strip(),
+            "os_user": operator,
+            "database_user": conn.execute("SELECT session_user").fetchone()[0],
+            "destination": asdict(_destination(conn)),
+            "listing_sha256": listing,
+        }
+        refs = tuple(call.ref for _, calls in chosen for call in calls)
+        with recorded_run(conn, "EMBED", None, settings) as (run_id, outcome):
+            outcome.update(
+                calls=list(refs),
+                reconciled_runs=[
+                    {
+                        "run_id": run.run_id,
+                        "kind": ledger.kind(run),
+                        "run_type": run.run_type,
+                        "status": run.status,
+                        "calls": [
+                            {"ref": call.ref}
+                            | {
+                                k: call.record.get(k)
+                                for k in ("operation", "status", "sent_at", "billed_units")
+                            }
+                            for call in calls
+                        ],
+                    }
+                    for run, calls in chosen
+                ],
+            )
+    return Reconciliation(run_id, refs)

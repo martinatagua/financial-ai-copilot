@@ -265,7 +265,7 @@ def test_a_simulated_provider_makes_no_call():
 # --------------------------------------------------------------------------- the evaluation
 
 
-def _evaluate(retriever, cases=None):
+def _evaluate(retriever, cases=None, *, fail_closed=True):
     """An evaluation with its evidence, as the command line wires them."""
     outcome: dict = {}
     saved: list[dict] = []
@@ -278,6 +278,7 @@ def _evaluate(retriever, cases=None):
         corpus_verified=True,
         on_case=evidence.case,
         on_calls=evidence.calls,
+        fail_closed=fail_closed,
     )
     return result, outcome, saved
 
@@ -286,7 +287,7 @@ def test_24_successes_without_units_are_24_calls_of_unknown_billing_not_zero():
     """The case of the audit."""
     double = Double(meta=False)
 
-    result, outcome, saved = _evaluate(Adapters(double))
+    result, outcome, saved = _evaluate(Adapters(double), fail_closed=False)  # the run of TEST
 
     expected = NOTHING | {"calls_with_unknown_billing": 24}
     assert len(double.requests) == 24 and result["run"]["execution_error_count"] == 0
