@@ -2,7 +2,7 @@
 
 Asistente de demostración para analistas de **créditos a pequeñas empresas (capital de trabajo)** de una entidad **ficticia**, *Financiera Andina Demo*. Es un proyecto de portafolio con **datos y un corpus normativo totalmente sintéticos**: no está en producción, no usa datos de personas ni empresas reales, no contiene normas reales y **no aprueba ni rechaza créditos ni ejecuta operaciones**.
 
-> Qué es y qué no es. Hoy es un sistema determinista con un grafo de orquestación (LangGraph) y un **modelo simulado**, no un LLM. No hay LLM real, API desplegada, autenticación ni trazas persistentes (ver [§12](#12-limitaciones-conocidas)). Nada de lo que devuelve es una afirmación sobre una norma real, su vigencia ni su aplicabilidad, ni asesoría legal.
+> Qué es y qué no es. El asistente principal es un sistema determinista con un grafo de orquestación (LangGraph) y un **modelo simulado**, no un LLM. No hay LLM generativo, API desplegada ni autenticación, y el asistente no guarda trazas persistentes (ver [§12](#12-limitaciones-conocidas)). La recuperación híbrida V2.2 es un subsistema aparte, con su propia línea de comandos: usa Cohere para embeddings y reordenación, se [evaluó con llamadas reales sobre datos sintéticos](docs/experiments/V2.2-COHERE-RETRIEVAL-EVALUATION.md) y no genera respuestas. Nada de lo que devuelve es una afirmación sobre una norma real, su vigencia ni su aplicabilidad, ni asesoría legal.
 
 ## Índice
 
@@ -53,6 +53,8 @@ Solicitud ──► StateGraph (LangGraph) ──► respuesta estructurada
 | Evidencia | `regulatory_registry.py`, `ingest_regulatory.py`, `regulatory_retrieval.py`, `evidence.py`, `grounding_policy.py` |
 | Operación temporal | `effective_date.py` |
 | Demostraciones | `demo.py`, `agent_demo.py`, `postgres_agent_demo.py`, `regulatory_demo.py` |
+
+El diagrama y la tabla describen el asistente principal. La [recuperación híbrida V2.2](docs/v2_retrieval/README.md) (`retrieval/`) queda fuera de este grafo: busca con texto completo de PostgreSQL, vectores de Cohere Embed 5 en pgvector, Reciprocal Rank Fusion y Cohere Rerank 5 sobre los documentos sintéticos ingeridos. No está integrada en el asistente como RAG generativo.
 
 Las políticas y el modelo de confianza están en [`docs/GROUNDING_AND_ABSTENTION_POLICY.md`](docs/GROUNDING_AND_ABSTENTION_POLICY.md) y [`docs/CLAIM_SCOPE_TRUST_MODEL.md`](docs/CLAIM_SCOPE_TRUST_MODEL.md).
 
@@ -119,7 +121,7 @@ Glosario mínimo de los datos del expediente sintético:
 
 ## 9. Tecnologías
 
-Python 3.12 · [uv](https://docs.astral.sh/uv/) · Pydantic · LangGraph · Docling (ingesta V2.1) · PostgreSQL 17 con `psycopg` (SQL parametrizado, sin ORM) · Docker Compose (solo para la base) · pytest · Ruff.
+Python 3.12 · [uv](https://docs.astral.sh/uv/) · Pydantic · LangGraph · Docling (ingesta V2.1) · Cohere Embed 5 y Rerank 5, y pgvector (solo recuperación V2.2) · PostgreSQL 17 con `psycopg` (SQL parametrizado, sin ORM) · Docker Compose (solo para la base) · pytest · Ruff.
 
 ## 10. Estructura del repositorio
 
@@ -127,7 +129,7 @@ Python 3.12 · [uv](https://docs.astral.sh/uv/) · Pydantic · LangGraph · Docl
 src/financial_ai_copilot/   código del asistente (dominio, herramientas, grafo, evidencia)
 tests/
   unit/                     pruebas unitarias, incluidas test_postgres_adapters.py (dobles de conexión)
-  integration/              pruebas de grafo y 7 módulos de integración con PostgreSQL
+  integration/              pruebas de grafo y 11 módulos de integración con PostgreSQL
   pg_isolation.py           guarda: solo acepta una base aislada de pruebas
   pg_regulatory_support.py  utilidades de las pruebas regulatorias con PostgreSQL
   tools/run_isolated_pg_tests.sh   ejecuta la suite contra un contenedor PostgreSQL desechable
@@ -160,7 +162,7 @@ uv sync                    # crea el entorno con las dependencias fijadas en uv.
 ```bash
 uv run --no-sync python -m financial_ai_copilot.demo         # las dos herramientas
 uv run --no-sync python -m financial_ai_copilot.agent_demo   # el grafo con el modelo simulado
-uv run --no-sync pytest -q                                   # pruebas; los 7 módulos PostgreSQL de integración se omiten
+uv run --no-sync pytest -q                                   # pruebas; los 11 módulos PostgreSQL de integración se omiten
 uv run --no-sync ruff check .                                # lint
 uv run --no-sync ruff format --check .                       # formato, sin modificar archivos
 ```
@@ -179,7 +181,7 @@ uv run --no-sync --env-file .env python -m financial_ai_copilot.regulatory_demo
 
 `.env.example` es una **plantilla**: `POSTGRES_PASSWORD` está vacío a propósito. **No compartas ni versiones `.env`**. La imagen de PostgreSQL solo usa `POSTGRES_PASSWORD` al **inicializar** un volumen vacío. `db_setup`, `seed_demo` e `ingest_regulatory` son idempotentes y **escriben en la base**: ejecútalos solo contra tu base de demostración local.
 
-Las pruebas de integración con PostgreSQL exigen `TEST_DATABASE_URL` hacia una **base aislada y desechable** (nunca el `.env` de trabajo); una guarda (`tests/pg_isolation.py`) rechaza cualquier otro destino. Sin esa variable, los **siete módulos de integración con PostgreSQL se omiten** (`test_postgres_integration.py`, `test_postgres_regulatory_retrieval.py`, `test_postgres_regulatory_ingest.py`, `test_postgres_effective_date.py`, `test_postgres_v2_ingestion.py`, `test_postgres_v2_ingestion_states.py` y `test_postgres_v2_retrieval.py`). Las pruebas de `tests/unit/test_postgres_adapters.py` usan dobles de conexión y se ejecutan siempre.
+Las pruebas de integración con PostgreSQL exigen `TEST_DATABASE_URL` hacia una **base aislada y desechable** (nunca el `.env` de trabajo); una guarda (`tests/pg_isolation.py`) rechaza cualquier otro destino. Sin esa variable, los **once módulos de integración con PostgreSQL se omiten** (`test_postgres_integration.py`, `test_postgres_regulatory_retrieval.py`, `test_postgres_regulatory_ingest.py`, `test_postgres_effective_date.py`, `test_postgres_v2_ingestion.py`, `test_postgres_v2_ingestion_states.py`, `test_postgres_v2_retrieval.py`, `test_postgres_v2_boundary.py`, `test_postgres_v2_embed_billing.py`, `test_postgres_v2_ledger.py` y `test_postgres_v2_vector_integrity.py`). Las pruebas de `tests/unit/test_postgres_adapters.py` usan dobles de conexión y se ejecutan siempre.
 
 **Ingesta documental V2.1** (Docling y PostgreSQL): procesa los ocho documentos sintéticos del [benchmark V2](evals/v2/README.md) conservando la procedencia de cada elemento. Si detecta contenido que no pudo leer, el documento queda `NEEDS_REVIEW` o `BLOCKED`. `INGESTED` significa sin pérdidas conocidas, no contenido verificado ni integridad garantizada. No hay OCR. Ver la [guía de ingesta](docs/v2_ingestion/README.md), que incluye cómo disponer de pgvector.
 
@@ -190,7 +192,7 @@ uv run --no-sync --env-file .env python -m financial_ai_copilot.ingestion ingest
 uv run --no-sync --env-file .env python -m financial_ai_copilot.ingestion verify
 ```
 
-**Recuperación híbrida V2.2** (FTS, Cohere Embed 5 con pgvector, RRF y rerank) sobre lo ingerido. Sin autorización de pago ni `COHERE_API_KEY` funciona la búsqueda léxica; el resto se prueba con proveedores simulados. Ver la [guía de recuperación](docs/v2_retrieval/README.md).
+**Recuperación híbrida V2.2** (FTS, Cohere Embed 5 con pgvector, RRF y rerank) sobre lo ingerido. Sin autorización de pago ni `COHERE_API_KEY` funciona la búsqueda léxica, y las pruebas automáticas usan proveedores simulados. Las estrategias con Cohere exigen la clave y las dos autorizaciones. Ver la [guía de recuperación](docs/v2_retrieval/README.md).
 
 **Suite completa contra PostgreSQL aislado** (requiere Docker y la imagen `postgres:17` ya disponible en local, porque el script no la descarga):
 
@@ -214,17 +216,30 @@ DOCKER_BIN=docker bash tests/tools/run_isolated_pg_tests.sh
 >
 > Las pruebas con PostgreSQL cubren la persistencia de expedientes, la recuperación de texto completo (diccionario `spanish`), la búsqueda por identificador, la ingesta idempotente, las restricciones SQL y el rollback, la operación temporal y el grafo sobre la base de datos.
 >
-> **No es una validación en producción. No se verificaron:** concurrencia, `statement_timeout`, rendimiento ni otras versiones de PostgreSQL. Tampoco se validó contra ningún corpus normativo real, que no forma parte del proyecto.
+> **No es una validación en producción. En esas ejecuciones no se verificaron, para el asistente principal:** concurrencia, `statement_timeout`, rendimiento ni otras versiones de PostgreSQL. Tampoco se validó contra ningún corpus normativo real, que no forma parte del proyecto.
 >
 > Las 709 pruebas con PostgreSQL (572 sin base de datos) corresponden a una revisión anterior, `2501705775662678c12a6b6417fd52794956403e`. En ella se comprobaron además las dos demostraciones sin base de datos y la instalación con `uv sync --frozen` en un entorno limpio; esas dos comprobaciones no se han repetido sobre el código actual.
 
+### Evaluación V2.2 con Cohere
+
+Cuatro estrategias sobre el [benchmark V2 congelado](evals/v2/README.md) (8 documentos sintéticos, 50 unidades). Conjunto TEST: 45 casos con evidencia relevante y 66 secciones relevantes; la latencia se mide sobre las 50 búsquedas.
+
+| Estrategia | Recall@5 macro | Secciones halladas @5 | nDCG@5 | p95 (ms) |
+|---|---:|---:|---:|---:|
+| A, léxica | 0.8778 | 56/66 | 0.7744 | 33.616 |
+| B, vectorial | 0.9500 | 61/66 | 0.8837 | 399.112 |
+| C, híbrida | 0.9278 | 58/66 | 0.8795 | 422.552 |
+| D, rerank | 0.9574 | 60/66 | 0.9182 | 1230.783 |
+
+D tiene el Recall@5 macro y el nDCG@5 más altos en TEST, con la latencia mayor; B halla una sección más que D y responde antes. El Recall@5 macro promedia el recall de cada caso y las secciones halladas son un recuento total, así que pueden ordenar distinto. En DEV el orden por Recall@5 macro es otro. No hay un ganador general ni se hizo ninguna prueba estadística, y el resultado no se extrapola a documentos, políticas ni clientes reales. Método, resultados DEV y TEST, consumo y límites: [informe de evaluación](docs/experiments/V2.2-COHERE-RETRIEVAL-EVALUATION.md).
+
 ## 12. Limitaciones conocidas
 
-**Lo que no existe:** LLM real, autenticación, API desplegada, trazas persistentes, memoria conversacional, ruta mixta (expediente + pregunta normativa), OCR, recuperación vectorial o híbrida en el asistente V1 (la [V2.2](docs/v2_retrieval/README.md) es independiente y sus resultados con Cohere están pendientes), migraciones de las tablas de V1 (la ingesta V2.1 tiene las suyas) y pool de conexiones.
+**Lo que no existe:** LLM generativo, autenticación, API desplegada, trazas persistentes en el asistente principal (La V2.2 persiste sus ejecuciones de recuperación y determinados datos de consumo en PostgreSQL local, aunque no todas las operaciones están cubiertas por el registro de cargos ni por su reconciliación.), memoria conversacional, ruta mixta (expediente + pregunta normativa), OCR, recuperación vectorial o híbrida en el asistente V1 (la [V2.2](docs/v2_retrieval/README.md) es independiente; ver su [evaluación con Cohere](docs/experiments/V2.2-COHERE-RETRIEVAL-EVALUATION.md)), migraciones de las tablas de V1 (la ingesta V2.1 tiene las suyas) y pool de conexiones.
 
 **Corpus sintético:** ninguna disposición, fecha, umbral o estado del corpus es una norma real. Los resultados de la ruta normativa demuestran los **controles** (elegibilidad, aptitud, citas, abstención), no el contenido de ninguna regulación. Una respuesta del asistente no puede leerse como asesoría legal ni como validación regulatoria.
 
-**Recuperación (falsas abstenciones):** la búsqueda exige que **todos** los términos de la consulta aparezcan (semántica AND). Una consulta en lenguaje natural con palabras que no figuran en los resúmenes puede abstenerse aunque existan disposiciones relacionadas. No se ha relajado la búsqueda para evitarlo. Este paquete no incluye evaluaciones históricas de recuperación, y no se afirma que puedan reejecutarse.
+**Recuperación (falsas abstenciones):** la búsqueda exige que **todos** los términos de la consulta aparezcan (semántica AND). Una consulta en lenguaje natural con palabras que no figuran en los resúmenes puede abstenerse aunque existan disposiciones relacionadas. No se ha relajado la búsqueda para evitarlo. Este paquete no incluye evaluaciones históricas de la recuperación normativa de V1, y no se afirma que puedan reejecutarse.
 
 **Evidencia:** toda la evidencia es un resumen del registro; no hay texto literal verificado.
 

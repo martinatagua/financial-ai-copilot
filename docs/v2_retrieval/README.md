@@ -4,7 +4,7 @@ Búsqueda sobre los documentos sintéticos ingeridos por la [V2.1](../v2_ingesti
 
 **Solo datos sintéticos.** No indexar, buscar ni enviar a un proveedor expedientes, políticas ni datos de personas o empresas reales: no hay retención, control de acceso a las trazas ni revisión de privacidad para ello.
 
-**Estado de Cohere: `PENDING_API_AUTHORIZATION`.** La integración está escrita y probada contra el SDK real con una API en memoria. No se ha hecho ninguna llamada a Cohere, así que **no hay resultados de calidad** para las estrategias B, C y D.
+**Estado de Cohere: evaluado en DEV y TEST** con llamadas reales sobre el corpus sintético. Resultados en §10 y en el [informe de evaluación](../experiments/V2.2-COHERE-RETRIEVAL-EVALUATION.md). Las llamadas siguen exigiendo autorización en cada invocación (§12): sin `--allow-paid-api` la CLI responde `PENDING_API_AUTHORIZATION`, sin clave `CREDENTIALS_REQUIRED` y sin `--allow-synthetic-data-egress` `PENDING_DATA_EGRESS_AUTHORIZATION`. Esos mensajes describen la invocación, no el estado del proyecto.
 
 ## 1. Arquitectura
 
@@ -84,7 +84,7 @@ $R report --set test
 * Las migraciones necesitan **pgvector**. Sin él, 007 y 008 quedan `BLOCKED` y solo funciona la búsqueda léxica.
 * Tras actualizar desde una base con 007, `build` aplica 008. Los vectores anteriores quedan `UNSEALED` y B, C y D se niegan hasta descartarlos y volver a ejecutar `embed` (§3).
 * `--provider simulated` ejecuta B, C y D sin red. Sus números **no miden calidad**.
-* Cada `build`, `embed`, búsqueda y evaluación queda en `retrieval_runs` con un `run_id`.
+* Cada `build`, `embed`, `search` y evaluación que llega a ejecutarse queda en `retrieval_runs` con un `run_id`. Una evaluación es una sola ejecución `EVALUATE`: sus búsquedas no crean ejecuciones `SEARCH`. `calibrate-dev` no registra ninguna.
 * La normalización v2 cambia el `index_id`: tras actualizar hay que volver a ejecutar `build`. Las unidades del índice anterior quedan sin uso. Los embeddings se identifican por el texto y el modelo, así que se reutilizan solo si el texto es idéntico.
 * En `CURRENT`, una consulta sobre otro momento de la política, o con una fecha que puede serlo, no recibe políticas, y tampoco con un `--as-of` que no cubra lo que nombra (§9): repítela con la fecha que pide, con `--all-versions` o, si la fecha solo describe datos, `--dates-are-data`.
 * Códigos de salida: 0 correcto, 1 configuración, benchmark o corpus, 2 base de datos, 3 proveedor, índice incompleto, vectores que no superan la verificación, lotes de `embed` sin conciliar, un cargo sin conciliar, facturación desconocida, más de un lote de corpus, una evaluación ya pagada sin autorizar, otra operación de pago en marcha, o un reenvío o una conciliación rechazados (§11) o contenido rechazado por la frontera de datos, 4 falta autorización o credencial, también si `evaluate-dev` ejecutó solo parte de las estrategias solicitadas.
@@ -303,6 +303,7 @@ Cada caso se busca en `CURRENT` a la `reference_date` del benchmark, **2026-12-1
 
 * Señal `RESOLVED`, búsqueda `OK`, política `APPLICABLE`: **se determinó el contexto temporal; eso no dice que se recuperara la evidencia.**
 * Resultado real de la estrategia A: **Recall@5 = 0/3**. Las cinco primeras secciones son del informe de visita y del expediente; ninguna es de la política.
+* Resultado observado de B, C y D en DEV con Cohere: **Recall@5 = 1/3** cada una.
 * Máximo temporalmente alcanzable: **2/3**. La tercera evidencia etiquetada es la sección S2 de la versión 2.0, publicada el 2026-10-12 y vigente desde el 2026-11-01: **no existía en la fecha del caso**.
 * El caso se mantiene en el denominador. No se modifican las etiquetas ni los hashes congelados.
 
@@ -317,26 +318,54 @@ Cada caso se busca en `CURRENT` a la `reference_date` del benchmark, **2026-12-1
 | `V2-TEST-036` | `CURRENT`, declarado a propósito |
 | `V2-TEST-037` | `AS_OF` 2026-10-31 |
 
-Los demás se buscan en `CURRENT`. Ninguna consulta de TEST se ha ejecutado.
+Los demás se buscan en `CURRENT`. Los resultados de TEST están más abajo y en el [informe](../experiments/V2.2-COHERE-RETRIEVAL-EVALUATION.md).
 
 **Tres casos sin plan salen `AMBIGUOUS`.** `V2-TEST-031`, `032` y `041` fechan datos de un expediente, pero en `CURRENT` el detector no puede saberlo: se buscan **sin políticas** y con `policy_status` `AMBIGUOUS`. Sus etiquetas no incluyen ninguna política, así que no pierden evidencia etiquetada; sí cambia con qué compite, porque las unidades de política no son candidatas. La evaluación no confirma las fechas (`--dates-are-data`) y no se les declara contexto. Los otros 41 salen `NOT_DETECTED`. Una prueba fija la lectura de las 44 preguntas, sin índice ni búsqueda; no sirve para ajustar el detector con TEST.
+
+Lo anterior es lo previsto por el diseño. **Observado en TEST:** `V2-TEST-031`, `032` y `041` salieron `AMBIGUOUS` en las cuatro estrategias, con las políticas retenidas, y los otros 41 casos sin plan, `NOT_DETECTED`.
 
 ### Diagnóstico de vigencia
 
 Las métricas oficiales leen las etiquetas congeladas tal como están. Aparte, cada caso guarda `temporal_diagnostic`, calculado con la vigencia que aplicó **su única búsqueda**: no hay una segunda búsqueda ni llamadas de más al proveedor, y ninguna métrica sale de él.
 
-| Dimensión | Qué es | `V2-DEV-008`, estrategia A |
-|---|---|---:|
-| Literal oficial | Secciones etiquetadas halladas en el top 5 | 0/3 |
-| Máximo alcanzable en su fecha | Etiquetas de versiones dentro del alcance temporal del caso | 2/3 |
-| Vigente recuperada | De esas, las halladas en el top 5 | 0/2 |
-| Fuera de fecha recuperadas | Secciones devueltas de versiones fuera del alcance | 0 |
+| Dimensión (`V2-DEV-008`) | Qué es | A | B | C | D |
+|---|---|---:|---:|---:|---:|
+| Literal oficial | Secciones etiquetadas halladas en el top 5 | 0/3 | 1/3 | 1/3 | 1/3 |
+| Máximo alcanzable en su fecha | Etiquetas de versiones dentro del alcance temporal del caso | 2/3 | 2/3 | 2/3 | 2/3 |
+| Vigente recuperada | De esas, las halladas en el top 5 | 0/2 | 1/2 | 1/2 | 1/2 |
+| Fuera de fecha recuperadas | Secciones devueltas de versiones fuera del alcance | 0 | 0 | 0 | 0 |
+
+En TEST, `V2-TEST-033` y `V2-TEST-037` obtuvieron 2/3 en las cuatro estrategias: el máximo alcanzable en su fecha. Los tres casos con máximo 2/3 (`V2-DEV-008`, `V2-TEST-033` y `V2-TEST-037`) tienen una etiqueta que no regía en la fecha evaluada, así que no admiten puntuación perfecta. Que no se devolvieran secciones fuera de fecha es el efecto esperado del filtro SQL (§9), no una medida de la calidad del orden.
 
 El informe lista, por estrategia, los casos con máximo inferior a 1 o con secciones fuera de fecha, y cuenta aparte los que no tienen diagnóstico en ninguna estrategia (por ejemplo, por un error): de ellos no afirma nada. El máximo solo mira la vigencia: no descuenta la profundidad `k` ni una retirada de políticas por la señal temporal (§9).
 
-### DEV medido: estrategia A (léxica)
+### Resultados con Cohere: DEV y TEST
 
-11 casos con evidencia relevante (`V2-DEV-012` no evaluable), PostgreSQL 17 desechable.
+Media macro por caso; las secciones halladas son un recuento total. Las dos medidas pueden ordenar distinto. Método, análisis y límites: [informe de evaluación](../experiments/V2.2-COHERE-RETRIEVAL-EVALUATION.md).
+
+**DEV** (desarrollo, no oficial), run_id `7b8382d3-5f2d-4daf-9c5c-d38f1f5fc24b`: 11 casos con evidencia relevante, 16 secciones.
+
+| Estrategia | Recall@1 macro | Recall@3 macro | Recall@5 macro | nDCG@5 | Secciones @5 | Errores | p50 ms | p95 ms |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| A, léxica | 0.4848 | 0.7576 | 0.8485 | 0.7101 | 11/16 | 0 | 24.863 | 29.795 |
+| B, vectorial | 0.7727 | 0.8485 | 0.9091 | 0.8671 | 13/16 | 0 | 360.146 | 655.567 |
+| C, híbrida | 0.6364 | 0.8788 | 0.9394 | 0.8280 | 14/16 | 0 | 374.123 | 544.526 |
+| D, rerank | 0.8333 | 0.8788 | 0.8788 | 0.9035 | 12/16 | 0 | 1097.143 | 1309.144 |
+
+**TEST** (conjunto oficial), run_id `a6eec8c2-1808-4399-bdb8-22cb2e017b74`: 45 casos con evidencia relevante, 66 secciones.
+
+| Estrategia | Recall@1 macro | Recall@3 macro | Recall@5 macro | nDCG@5 | Secciones @5 | Errores | p50 ms | p95 ms |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| A, léxica | 0.5315 | 0.7759 | 0.8778 | 0.7744 | 56/66 | 0 | 24.672 | 33.616 |
+| B, vectorial | 0.6759 | 0.8648 | 0.9500 | 0.8837 | 61/66 | 0 | 378.860 | 399.112 |
+| C, híbrida | 0.6981 | 0.8722 | 0.9278 | 0.8795 | 58/66 | 0 | 402.862 | 422.552 |
+| D, rerank | 0.7315 | 0.9222 | 0.9574 | 0.9182 | 60/66 | 0 | 1178.324 | 1230.783 |
+
+Recall, nDCG y secciones se calculan sobre los casos evaluables (11 en DEV y 45 en TEST); p50 y p95, sobre todas las búsquedas (12 y 50). Las dos ejecuciones comparten la huella `46863a8ef9c6`. No evaluables para recuperación: `V2-DEV-012`, `V2-TEST-046` (solo evidencia `ATTACK`) y `V2-TEST-047` a `050` (planificación de herramientas). Miden recuperación, no respuestas generadas.
+
+### Calibración léxica en DEV: historial anterior a Cohere
+
+Media macro sobre 11 casos con evidencia relevante (`V2-DEV-012` no evaluable), PostgreSQL 17 desechable.
 
 | Momento | Recall@1 | Recall@3 | Recall@5 | nDCG@5 | Secciones @1/@3/@5 (de 16) |
 |---|---:|---:|---:|---:|---|
@@ -346,15 +375,15 @@ El informe lista, por estrategia, los casos con máximo inferior a 1 o con secci
 
 Las dos últimas filas se midieron con `evaluate-dev` sobre el mismo índice. Los pesos actuales hallan una sección menos en el top 5 que los descartados (11 frente a 12).
 
-Latencia de A en esa máquina: p50 ≈ 23 ms, p95 ≈ 23 ms. No es comparable entre máquinas.
+Latencia de A en esa medición anterior: p50 ≈ 23 ms, p95 ≈ 23 ms. No es comparable entre máquinas.
 
 ### Proveedores simulados: comprobación funcional, no calidad
 
-B, C y D **no se han medido con modelos reales**. Los proveedores simulados son deterministas y solo comprueban que el flujo funciona; sus cifras de Recall o nDCG cambian con la normalización y no dicen nada sobre Cohere.
+Los proveedores simulados son deterministas y solo comprueban que el flujo funciona; sus cifras de Recall o nDCG cambian con la normalización y no dicen nada sobre Cohere. Las medidas de B, C y D con modelos reales son las de arriba.
 
 ### Configuración preseleccionada
 
-[`retrieval_config.json`](retrieval_config.json): `any_term`, `ts_rank`, `rank_normalization` 0, peso de encabezado 1.0 y de cuerpo 0.4, `exact_weight` 0.1. RRF `k=60`, rerank y chunking: valores por defecto, sin ajustar. **TEST no se ha ejecutado.**
+[`retrieval_config.json`](retrieval_config.json): `any_term`, `ts_rank`, `rank_normalization` 0, peso de encabezado 1.0 y de cuerpo 0.4, `exact_weight` 0.1. RRF `k=60`, rerank y chunking: valores por defecto, sin ajustar. DEV y TEST con Cohere usaron esta configuración (`e87ba2f2e408`). **TEST ya se ha observado:** ajustar algo contra sus resultados le quitaría el valor de evidencia independiente.
 
 Son los pesos vigentes antes del barrido, con la normalización versión 2. Las diez sondas de exactitud quedan en las cinco primeras secciones (7 en la primera).
 
@@ -371,7 +400,7 @@ No se ha vuelto a barrer ni a elegir pesos. Una calibración futura necesita son
 
 ### Protección de TEST
 
-Cada evaluación guarda una huella: configuración completa, `index_id`, versiones de normalizador y serializador, hashes del benchmark y del catálogo, plan temporal, contenido del corpus guardado, modelos, la configuración del cliente SDK que decide cuántos intentos hace una llamada (`max_retries`, política de reintentos y redirecciones; las estrategias de un experimento deben usar la misma), hash del código y de `uv.lock`, y versiones de Python, PostgreSQL, pgvector y librerías; además del commit y el estado del árbol. **Antes de ejecutar TEST, de evaluar B, C o D o de usar Cohere quedan estos límites:**
+Cada evaluación guarda una huella: configuración completa, `index_id`, versiones de normalizador y serializador, hashes del benchmark y del catálogo, plan temporal, contenido del corpus guardado, modelos, la configuración del cliente SDK que decide cuántos intentos hace una llamada (`max_retries`, política de reintentos y redirecciones; las estrategias de un experimento deben usar la misma), hash del código y de `uv.lock`, y versiones de Python, PostgreSQL, pgvector y librerías; además del commit y el estado del árbol. **Siguen vigentes estos límites:**
 
 1. Los vectores entran en la verificación y en la huella (abajo), pero el hash que los sella está en la misma base: no autentica a quien pueda escribir en ella.
 2. La frontera de datos (§12) no puede comprobar que el texto de una consulta sea sintético: depende de quien lo escribe y lo autoriza.
@@ -446,7 +475,7 @@ El plan cubre el destino, el proveedor con sus parámetros, el total de vectores
 
 * 11 casos puntuables en DEV: un caso vale 0.09. Con 145 configuraciones el riesgo de sobreajuste es alto.
 * Sus etiquetas no modelan la vigencia (`V2-DEV-008`).
-* Con 50 unidades, 50 candidatos cubren casi todo lo que ve un analista: las métricas no extrapolan.
+* El índice tiene 50 unidades y el límite es de 50 candidatos: en DEV y TEST no excluyó ninguna unidad autorizada. La recuperación de primera etapa a escala no está evaluada y las métricas no extrapolan.
 
 ## 11. Observabilidad
 
@@ -480,7 +509,7 @@ Es evidencia, no un resultado: `report` y las puertas de TEST solo leen ejecucio
 * Los proveedores simulados no hacen llamadas: todas las cifras quedan vacías.
 * Una cifra cuenta llamadas lógicas, no intentos HTTP. `embed`, `evaluate-dev` y `compare-test` fijan `max_retries=0` en el SDK, así que coinciden. `search` conserva 2 reintentos: ante 500, 429 o un fallo de conexión una llamada puede ser hasta 3 intentos, y nada aquí dice cuáles cobra el proveedor.
 * Cada registro lleva además `sent_at` y `answered_at` (UTC), `response_id` (el identificador que devolvió el proveedor; `null` si no dio ninguno) y `units_unreadable` (informó algo que no es un recuento de unidades: la facturación queda desconocida). Sirven para conciliar con el panel del proveedor.
-* Las búsquedas sueltas (`search`) guardan su propio recuento, como antes; no usan este registro.
+* Las búsquedas directas (`search`) generan una ejecución `SEARCH` en `retrieval_runs` y guardan las unidades informadas por el proveedor, pero no generan registros por llamada en `provider_calls`. No están cubiertas por `ledger.history` ni por `reconcile`. Si fallan o se interrumpen, el consumo puede no constar. Conservan dos reintentos del SDK.
 * **Facturación desconocida en un éxito.** `evaluate-dev` se detiene en esa llamada. `embed` guarda primero los vectores de ese lote, que ya están pagados, y se detiene sin enviar el siguiente; la ejecución queda `FAILED` con código 3. Un `embed` posterior no los vuelve a enviar y también termina con código 3, hasta que se concilie (abajo).
 * El límite de 48 llamadas es por ejecución. Repetir un DEV pagado exige autorizarlo (abajo).
 
@@ -505,7 +534,7 @@ El embedding del corpus hace como mucho **una** llamada externa: si los textos p
 
 ### Cargos abiertos y conciliación
 
-Una llamada enviada sin facturación determinada queda **abierta**, acabara como acabara. Se deduce de `retrieval_runs`; no hay tabla ni estado nuevo. El registro cubre `embed`, `evaluate-dev` y `compare-test`. **`search` no está en él**: no registra la llamada antes de enviarla, no se puede conciliar aquí y sus posibles costes no constan, así que esto no es una protección global del gasto.
+Una llamada enviada sin facturación determinada queda **abierta**, acabara como acabara. Se deduce de `retrieval_runs`; no hay tabla ni estado nuevo. El registro cubre `embed`, `evaluate-dev` y `compare-test`. **`search` queda fuera del registro de cargos.** Guarda su propia ejecución `SEARCH` en `retrieval_runs`, con las unidades que informó el proveedor. No deja un registro por llamada, y si falla o se interrumpe el consumo puede no constar. No comprueba cargos abiertos, no toma el bloqueo de pago, `reconcile` no la ve y conserva 2 reintentos del SDK. Esto no constituye una protección global del gasto.
 
 | Comando | Se detiene, antes de enviar nada, si |
 |---|---|
@@ -569,7 +598,9 @@ En el plan, cada texto de un lote bloqueado lleva un estado:
 
 `embed` y el reenvío toman sin esperar un bloqueo consultivo de sesión por proveedor y modelo (no por índice: los vectores se comparten entre índices) y, si el proveedor es externo, además el de operaciones de pago. El segundo proceso se rechaza antes de llamar a nadie. El bloqueo va en la misma conexión que guarda el progreso: si se pierde, no se puede guardar ni, por tanto, enviar otro lote. PostgreSQL lo libera al cerrarse la sesión. `embed_index` exige una conexión `autocommit`.
 
-Cada búsqueda guarda en `retrieval_runs`: identificador de la solicitud (`request_id`, el `run_id`), SHA-256 y longitud de la consulta, analista, expedientes permitidos, estrategia, filtros, contexto temporal, versiones de política buscadas y excluidas, candidatos, resultados por sección con sus referencias, ranking completo, modelos, dimensión, latencia por etapa, unidades facturadas y clase del error. Nunca credenciales.
+Cada búsqueda directa (`search`, o `Retriever.search` con `record=True`, su valor por defecto) guarda en `retrieval_runs` una ejecución `SEARCH` con: identificador de la solicitud (`request_id`, el `run_id`), SHA-256 y longitud de la consulta, analista, expedientes permitidos, estrategia, filtros, contexto temporal, versiones de política buscadas y excluidas, candidatos, resultados por sección con sus referencias, ranking completo, modelos, dimensión, latencia por etapa, unidades facturadas y clase del error. Nunca credenciales.
+
+Las búsquedas de `evaluate-dev` y `compare-test` usan `record=False`: no crean ejecuciones `SEARCH`. Cada caso queda dentro de la única ejecución `EVALUATE`, con sus resultados, su latencia, las unidades facturadas y un registro por llamada al proveedor, que es lo que leen `ledger.history` y `reconcile` (arriba). Ese registro por caso no guarda lo mismo que una ejecución `SEARCH`. Las búsquedas de `calibrate-dev`, solo léxicas y también con `record=False`, no se registran en la base.
 
 **El texto de la consulta no se guarda ni se registra**, porque es texto libre y puede nombrar a una persona real. Tampoco sus fragmentos:
 
@@ -616,7 +647,7 @@ Consecuencia: un índice con cualquier documento ingerido ajeno al corpus no pue
 * Una revocación posterior a la emisión puede caer en la pequeña ventana anterior al envío, y esa petición saldría.
 * La garantía corresponde a este flujo síncrono y a datos sintéticos. Si se introducen colas, ejecución asíncrona o reintentos propios, hay que volver a evaluarla.
 
-**Registro.** `retrieval_runs` guarda la decisión: en `embed`, documentos elegibles y rechazados con motivo, hashes, unidades afectadas y `ALLOWED` o `REFUSED`; en una búsqueda, la autorización de la consulta y las exclusiones del reranker. Los motivos son códigos (`NOT_IN_ALLOWLIST`, `VERSION_NOT_IN_ALLOWLIST`, `INGESTION_STATUS_*`, `CANONICAL_SOURCE_UNVERIFIABLE`, `SOURCE_HASH_MISMATCH`, `CONTENT_HASH_MISMATCH`, `ELEMENTS_MISMATCH`, `METADATA_MISMATCH:*`, `UNIT_WITHOUT_CANONICAL_MATCH`, `UNIT_ELEMENTS_MISMATCH`, `UNIT_CONTENT_MISMATCH`, `UNIT_NOT_VERIFIED`, `NOT_AUTHORIZED_FOR_ANALYST`), sin textos.
+**Registro.** `retrieval_runs` guarda la decisión: en `embed`, documentos elegibles y rechazados con motivo, hashes, unidades afectadas y `ALLOWED` o `REFUSED`; en una búsqueda directa, la autorización de la consulta y las exclusiones del reranker (una evaluación no guarda esas dos decisiones por caso). Los motivos son códigos (`NOT_IN_ALLOWLIST`, `VERSION_NOT_IN_ALLOWLIST`, `INGESTION_STATUS_*`, `CANONICAL_SOURCE_UNVERIFIABLE`, `SOURCE_HASH_MISMATCH`, `CONTENT_HASH_MISMATCH`, `ELEMENTS_MISMATCH`, `METADATA_MISMATCH:*`, `UNIT_WITHOUT_CANONICAL_MATCH`, `UNIT_ELEMENTS_MISMATCH`, `UNIT_CONTENT_MISMATCH`, `UNIT_NOT_VERIFIED`, `NOT_AUTHORIZED_FOR_ANALYST`), sin textos.
 
 **Lo que la frontera no cubre.**
 
@@ -631,7 +662,7 @@ Las automáticas no usan red ni claves. El job sin PostgreSQL ejecuta además el
 
 ## 14. Limitaciones
 
-* B, C y D sin medir con modelos reales.
+* B, C y D se han medido con Cohere solo sobre este corpus sintético de 50 unidades, con una ejecución de pago registrada por conjunto; eso no dice nada de otro corpus ni de la recuperación a escala (§10).
 * La vigencia depende de las fechas del catálogo; la regla de transición no se aplica sola.
 * La detección de consultas históricas son reglas sobre palabras (§9): no garantiza detectarlas todas, en particular las preguntas en pasado sin fecha ni versión.
 * La confirmación de que las fechas dudosas describen datos vale para todas las de la consulta, no para una concreta.
