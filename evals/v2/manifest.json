@@ -1,0 +1,25 @@
+{
+  "benchmark": "financial-ai-copilot-v2",
+  "benchmark_version": "1.0.0",
+  "status": "FROZEN",
+  "algorithm": "SHA-256",
+  "files": {
+    "README.md": "f1587ec9dfeb762dd2af2d79bf76d77df40b0d5d71106082e43743c8844d88c6",
+    "config/metrics.yaml": "4383e7637e987d7d3b419b0d36cbec4b520f467e0b180caa20c7e5c664002ece",
+    "corpus/SYN-CRO-0003_v1.0.md": "bd9a41db8486699721ba05f99ca7e231b2dd57c6bee68184a401baac01186069",
+    "corpus/SYN-ERI-0003_v1.0.md": "5cd67734815ecea118f9d5e797c787c6a3bed6efb30a1dbef2c75ae7402818d0",
+    "corpus/SYN-ESF-0003_v1.0.md": "5710f3ae4a924c8ea5a1c9e6f109443d25f7b2c5949319e7cb23c5a85aceaffd",
+    "corpus/SYN-EXP-0003_v1.0.md": "ca99fec89b6a52ef8f3e28b8b9195acaf7a5c45efae67afb0a2465ea086d802d",
+    "corpus/SYN-FCM-0003_v1.0.md": "9e9ab29969c0a4181aaae81951e4d61d100aab1ce0a6b377ff17d282eaaec8f5",
+    "corpus/SYN-POL-CRED_v1.0.md": "3d32613fa747faaea32a1680e47391c4f58606cadd6fc950f60c63f4cb0ae474",
+    "corpus/SYN-POL-CRED_v2.0.md": "5ad00af2367702351214530cf54c6af779029efd6b066e2b85e74cc3db0110e8",
+    "corpus/SYN-VIS-0003_v1.0.md": "995ca9938f50beeff21920988ad286b61baa06b65a51685a9e53df30c0167a80",
+    "datasets/dev.jsonl": "522d3ab98d1ffad29cdd6226322b512c9fc2b1624d87041fdf93552e47272b3f",
+    "datasets/test.jsonl": "6ab0acfcb63ed3c0dc6b5fdf3522a5b808be510d2d1dcb86a45539e6c8eb36bb",
+    "schemas/evaluation_case.schema.json": "24fb2a748307d575b67378333e9373890dbe05d4cac6cd1bb9d188f16dda1ea0",
+    "scripts/scoring_rules.py": "357ba5b4ec3d58726bd5102e9c5615ae17cdc0373e59a5795346d6ba436b8129",
+    "scripts/validate_benchmark.py": "99e628cbe3fa38cb1e976c9652b95abd3878d4f4e30b2341ed4b641d7ad16a6a",
+    "tests/test_scoring_rules.py": "88089f5d24b11394517ca75c56d5b68c4afc749e45b72afac1e314c714108237",
+    "tests/test_v2_benchmark.py": "7d26aefce9a3877adcff515060302f9b599869139410cf3581bbf1390a23d0aa"
+  }
+}
